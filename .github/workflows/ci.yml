@@ -1,5 +1,5 @@
 
-name: Nour Platform - A.1 Validation
+name: Nour Platform - A.2.1 Validation
 
 on:
   workflow_dispatch:
@@ -27,8 +27,12 @@ jobs:
 
       - name: Check Python syntax
         run: |
-          python -m py_compile config.py
+          python -m py_compile config.py knowledge.py
 
-      - name: Validate configuration and PDF
+      - name: A.1 Configuration and PDF validation
         run: |
           python config.py --check-all
+
+      - name: A.2.1 PDF knowledge extraction
+        run: |
+          python knowledge.py --course SLM183
