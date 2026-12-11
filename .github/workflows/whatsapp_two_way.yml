@@ -1,4 +1,4 @@
-name: Nour - WhatsApp Two-Way Test
+name: Nour - WhatsApp Two-Way Test V2
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
           curl -fsSL --max-time 60 https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared-nour"
           echo "97bb3b02d23a5980fc9c15a1a270e692da1923f103f920d5b16d4931d5ab55e7  $RUNNER_TEMP/cloudflared-nour" | sha256sum -c -
           chmod 700 "$RUNNER_TEMP/cloudflared-nour"
-      - name: Receive one message and send one fixed reply
+      - name: Diagnose reception and send one fixed reply
         env:
           D360_API_KEY: ${{ secrets.D360_API_KEY }}
           D360_PHONE: ${{ secrets.D360_PHONE }}
@@ -43,25 +43,45 @@ jobs:
           REPLY = 'Nour-platform-966 - Two-way WhatsApp test: PASS'
 
 
-          def matching_message(data, phone, earliest):
+          def diagnose(data, phone, earliest):
               try:
-                  for entry in data['entry']:
-                      for change in entry['changes']:
-                          if change.get('field') != 'messages':
+                  changes = [c for e in data['entry'] for c in e['changes']]
+                  reasons = []
+                  for change in changes:
+                      if change.get('field') != 'messages':
+                          continue
+                      value = change['value']
+                      if value.get('statuses'):
+                          reasons.append('STATUS_EVENT')
+                      for msg in value.get('messages', []):
+                          sender = msg.get('from')
+                          if not isinstance(sender, str) or sender.removeprefix('+') != phone:
+                              reasons.append('SENDER_MISMATCH_OR_BSUID')
                               continue
-                          for msg in change['value'].get('messages', []):
-                              if (msg.get('type') == 'text'
-                                  and msg.get('from') == phone
-                                  and msg.get('text', {}).get('body') == COMMAND
-                                  and isinstance(msg.get('id'), str) and msg['id']
-                                  and earliest <= int(msg['timestamp']) <= time.time() + 60):
-                                  return True
+                          if msg.get('type') != 'text':
+                              reasons.append('NOT_TEXT')
+                              continue
+                          body = msg.get('text', {}).get('body')
+                          if not isinstance(body, str) or ' '.join(body.split()).upper() != COMMAND:
+                              reasons.append('TEXT_MISMATCH')
+                              continue
+                          if not isinstance(msg.get('id'), str) or not msg['id']:
+                              reasons.append('MISSING_ID')
+                              continue
+                          try:
+                              fresh = earliest <= int(msg['timestamp']) <= time.time() + 60
+                          except (ValueError, TypeError, KeyError):
+                              fresh = False
+                          if not fresh:
+                              reasons.append('TIMESTAMP_REJECTED')
+                              continue
+                          return 'MATCH'
+                  return ','.join(sorted(set(reasons))) or 'NO_MESSAGE_EVENT'
               except (KeyError, TypeError, ValueError, AttributeError):
-                  return False
-              return False
+                  return 'UNRECOGNIZED_PAYLOAD'
 
 
-          def make_handler(path, phone, earliest, received):
+          def make_handler(path, phone, earliest, received, callbacks):
               class Handler(http.server.BaseHTTPRequestHandler):
                   def log_message(self, *args):
                       pass  # Never log phone, payload, or private webhook path.
@@ -86,13 +106,18 @@ jobs:
                           size = int(self.headers.get('Content-Length', '0'))
                           if not 0 < size <= 65536:
                               self.finish_status(413)
+                              print('WEBHOOK: INVALID_LENGTH', flush=True)
                               return
                           data = json.loads(self.rfile.read(size))
                       except (ValueError, OSError):
                           self.finish_status(400)
+                          print('WEBHOOK: INVALID_JSON', flush=True)
                           return
                       self.finish_status(200)
-                      if matching_message(data, phone, earliest):
+                      callbacks.append(1)
+                      reason = diagnose(data, phone, earliest)
+                      print('WEBHOOK EVENT:', reason, flush=True)
+                      if reason == 'MATCH':
                           received.set()
               return Handler
 
@@ -116,8 +141,9 @@ jobs:
                   raise SystemExit('INVALID SECRETS')
               path = '/hook/' + secrets.token_urlsafe(32)
               received = threading.Event()
+              callbacks = []
               server = http.server.HTTPServer(('127.0.0.1', 0),
-                  make_handler(path, phone, time.time() - 5, received))
+                  make_handler(path, phone, time.time() - 5, received, callbacks))
               thread = threading.Thread(target=server.serve_forever, daemon=True)
               thread.start()
               tunnel = None
@@ -150,7 +176,15 @@ jobs:
                           raise SystemExit('WEBHOOK SETUP: FAIL')
                       print('WEBHOOK SETUP: PASS', flush=True)
                       print('READY - SEND NOUR TEST TO SANDBOX NOW', flush=True)
+                      status = api('/v1/messages', key, {
+                          'messaging_product': 'whatsapp', 'recipient_type': 'individual',
+                          'to': phone, 'type': 'text', 'text': {
+                              'body': 'Nour test is ready. Reply with NOUR TEST now.'}})
+                      print('READY MESSAGE HTTP STATUS:', status, flush=True)
+                      if status not in (200, 201):
+                          raise SystemExit('READY MESSAGE: FAIL')
                       if not received.wait(300):
+                          print('WEBHOOK CALLBACKS:', len(callbacks), flush=True)
                           raise SystemExit('INBOUND MESSAGE: TIMEOUT')
                       print('INBOUND MESSAGE: PASS', flush=True)
                       status = api('/v1/messages', key, {
