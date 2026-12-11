@@ -1,5 +1,5 @@
 
-name: Nour Platform - A.2.1 Validation
+name: Nour Platform - A.2.3 Validation
 
 on:
   workflow_dispatch:
@@ -24,6 +24,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install -r requirements.txt
+          python -m pip check
 
       - name: Check Python syntax
         run: |
@@ -33,6 +34,31 @@ jobs:
         run: |
           python config.py --check-all
 
-      - name: A.2.1 PDF knowledge extraction
+      - name: A.2.2 Library validation
+        run: |
+          python -c "import pymupdf; import pypdf; print('LIBRARIES: PASS')"
+
+      - name: A.2.3 PDF classification and audit
         run: |
           python knowledge.py --course SLM183
+
+      - name: A.2.3 Verify audit output
+        run: |
+          python - <<'PY'
+          import json
+          from config import CACHE_DIR
+
+          path = CACHE_DIR / "SLM183_knowledge.json"
+          data = json.loads(path.read_text(encoding="utf-8"))
+
+          assert data["stage"] == "A.2.3"
+          assert data["total_pages"] == 29
+          assert len(data["pages"]) == 29
+          assert sum(data["classification_summary"].values()) == 29
+
+          print("PAGE COUNT: PASS")
+          print("CLASSIFICATION STRUCTURE: PASS")
+          print("CLASSIFICATION:", data["classification_summary"])
+          print("HUMAN REVIEW: REQUIRED")
+          print("A.2.3 TECHNICAL CHECK: PASS")
+          PY
