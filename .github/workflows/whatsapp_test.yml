@@ -1,0 +1,72 @@
+
+name: Nour - Real WhatsApp Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  whatsapp-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Send real WhatsApp test message
+        env:
+          D360_API_KEY: ${{ secrets.D360_API_KEY }}
+          D360_PHONE: ${{ secrets.D360_PHONE }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import re
+          import http.client
+
+          key = os.environ.get("D360_API_KEY", "")
+          phone = os.environ.get("D360_PHONE", "")
+
+          if not key or not re.fullmatch(r"967[0-9]{9}", phone):
+              raise SystemExit("INVALID SECRETS")
+
+          payload = {
+              "messaging_product": "whatsapp",
+              "recipient_type": "individual",
+              "to": phone,
+              "type": "text",
+              "text": {
+                  "body": "Nour-platform-966 - Real WhatsApp connection test"
+              }
+          }
+
+          conn = http.client.HTTPSConnection(
+              "waba-sandbox.360dialog.io",
+              timeout=30
+          )
+
+          try:
+              conn.request(
+                  "POST",
+                  "/v1/messages",
+                  body=json.dumps(payload),
+                  headers={
+                      "D360-API-KEY": key,
+                      "Content-Type": "application/json"
+                  }
+              )
+
+              response = conn.getresponse()
+              status = response.status
+              response.read()
+
+              print("HTTP STATUS:", status)
+
+              if status not in (200, 201):
+                  raise SystemExit("WHATSAPP API TEST: FAIL")
+
+              print("WHATSAPP API TEST: PASS")
+              print("DELIVERY CONFIRMATION: PENDING")
+
+          finally:
+              conn.close()
+          PY
