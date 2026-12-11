@@ -1,5 +1,5 @@
 
-name: Nour Platform - A.2.4 Validation
+name: Nour Platform - A.2.5.1 Validation
 
 on:
   workflow_dispatch:
@@ -78,15 +78,29 @@ jobs:
           print("PAGE COUNT: PASS")
           print("PAGE ORDER: PASS")
           print("CLASSIFICATION: PASS")
-          print("UNKNOWN PAGES: 0")
           print("HUMAN REVIEW: REQUIRED")
           PY
 
-      - name: A.2.4 Retrieval self-test
+      - name: A.2.4 Retrieval regression test
         run: |
           python retrieval.py --self-test
 
-      - name: A.2.4 Source integrity and protection
+      - name: A.2.5.1 Local AI integration validation
+        run: |
+          python - <<'PY'
+          import retrieval
+
+          assert retrieval.REVISION == "A.2.5.1"
+          assert retrieval.MODEL == "qwen2.5:1.5b"
+          assert callable(retrieval.local_select)
+          assert callable(retrieval.study_material)
+
+          print("MODEL CONFIGURATION: PASS")
+          print("LOCAL AI INTERFACE: PASS")
+          print("REAL MODEL: NOT TESTED")
+          PY
+
+      - name: A.2.5.1 Source integrity and protection
         run: |
           python - <<'PY'
           import json
@@ -95,7 +109,7 @@ jobs:
               get_course_pdf,
               calculate_sha256
           )
-          from retrieval import search
+          from retrieval import search, study_material
 
           path = CACHE_DIR / "SLM183_knowledge.json"
           data = json.loads(path.read_text(encoding="utf-8"))
@@ -108,7 +122,18 @@ jobs:
               data, "SLM183", "الكتابة"
           )
 
+          def forbidden_call(*args):
+              raise AssertionError("Unapproved source")
+
+          assert not study_material(
+              data,
+              "SLM183",
+              "الكتابة",
+              forbidden_call
+          )
+
           print("PDF SHA256: PASS")
-          print("UNVERIFIED SOURCE PROTECTION: PASS")
-          print("A.2.4 TECHNICAL VALIDATION: PASS")
+          print("SOURCE PROTECTION: PASS")
+          print("UNAPPROVED MODEL CALL BLOCKED: PASS")
+          print("A.2.5.1 TECHNICAL VALIDATION: PASS")
           PY
