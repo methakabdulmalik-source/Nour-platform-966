@@ -10,6 +10,8 @@ import vision
 import solver
 import verifier
 import dispatcher
+import session
+import whatsapp
 
 
 def page(n, text, verified=True, category='textbook'):
@@ -380,16 +382,217 @@ class RealDispatcherTests(unittest.TestCase):
             self.assertEqual(result['guide']['excerpts'], [{'page': 4, 'text': demo()['pages'][3]['text']}])
 
 
+class WhatsAppTests(unittest.TestCase):
+    SECRET = 'synthetic-test-secret-12345'
+    NOW = 1700000000
+    USER = '967700000001'  # synthetic fixture, never sent to any service
+
+    def event(self, **changes):
+        message = {'from': self.USER, 'id': 'wamid.synthetic1', 'timestamp': str(self.NOW),
+                   'type': 'text', 'text': {'body': '/review DEMO Gravity'}}
+        message.update(changes)
+        return {'object': 'whatsapp_business_account', 'entry': [{'id': '100', 'changes': [
+            {'field': 'messages', 'value': {'messaging_product': 'whatsapp',
+             'metadata': {'phone_number_id': '200'}, 'messages': [message]}}]}]}
+
+    def signed(self, payload):
+        import hashlib, hmac, json
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        return body, 'sha256=' + hmac.new(self.SECRET.encode(), body, hashlib.sha256).hexdigest()
+
+    def parse(self, payload):
+        return whatsapp.parse_events(*self.signed(payload), self.SECRET, '100', '200', now=self.NOW)
+
+    def adapter(self, active):
+        return whatsapp.SandboxAdapter(active, app_secret=self.SECRET, waba_id='100',
+                                      phone_id='200', clock=lambda: self.NOW)
+
+    def build(self, data, course, topic):
+        return solver.build_study_guide(data, course, topic, retriever=lambda *args: [
+            {'page': 4, 'text': data['pages'][3]['text']}])
+
+    def test_challenge(self):
+        query = {'hub.mode': 'subscribe', 'hub.verify_token': self.SECRET, 'hub.challenge': '123'}
+        self.assertEqual(whatsapp.verify_challenge(query, self.SECRET), '123')
+        query['hub.verify_token'] = 'wrong'
+        self.assertIsNone(whatsapp.verify_challenge(query, self.SECRET))
+
+    def test_valid_signature(self):
+        body, sig = self.signed(self.event())
+        self.assertTrue(whatsapp.signature_valid(body, sig, self.SECRET))
+        self.assertFalse(whatsapp.signature_valid(body + b' ', sig, self.SECRET))
+        self.assertFalse(whatsapp.signature_valid(body, sig, 'another-test-secret'))
+        with self.assertRaisesRegex(ValueError, 'SIGNATURE'):
+            whatsapp.parse_events(body, 'sha256=' + '0'*64, self.SECRET, '100', '200')
+
+    def test_valid_message(self):
+        self.assertEqual(self.parse(self.event()), [whatsapp.Inbound(self.USER, 'wamid.synthetic1', self.NOW, '/review DEMO Gravity')])
+
+    def test_wrong_account(self):
+        event = self.event()
+        event['entry'][0]['id'] = '999'
+        with self.assertRaisesRegex(ValueError, 'ACCOUNT MISMATCH'):
+            self.parse(event)
+
+    def test_wrong_phone(self):
+        event = self.event()
+        event['entry'][0]['changes'][0]['value']['metadata']['phone_number_id'] = '999'
+        with self.assertRaisesRegex(ValueError, 'PHONE MISMATCH'):
+            self.parse(event)
+
+    def test_stale_and_future(self):
+        for stamp in (self.NOW - 86400, self.NOW + 1):
+            self.assertEqual(self.parse(self.event(timestamp=str(stamp))), [])
+
+    def test_groups_media_status(self):
+        self.assertEqual(self.parse(self.event(group_id='g')), [])
+        self.assertEqual(self.parse(self.event(type='image')), [])
+        self.assertEqual(self.parse(self.event(context={'group_id': 'g'})), [])
+        event = self.event()
+        del event['entry'][0]['changes'][0]['value']['messages']
+        self.assertEqual(self.parse(event), [])
+
+    def test_bad_payloads(self):
+        for body in (b'{', b'{"object":1,"object":2}', b'\xff', b'x'*(whatsapp.MAX_BODY+1)):
+            with self.subTest(length=len(body)), self.assertRaises(ValueError):
+                self.parse(body)
+        with self.assertRaises(ValueError):
+            self.parse(self.event(**{'from': 'bad'}))
+
+    def test_event_limit(self):
+        event = self.event()
+        messages = event['entry'][0]['changes'][0]['value']['messages']
+        messages *= whatsapp.MAX_EVENTS + 1
+        with self.assertRaisesRegex(ValueError, 'EVENT LIMIT'):
+            self.parse(event)
+
+    def test_preview_and_no_send(self):
+        event = self.parse(self.event())[0]
+        payload = whatsapp.preview_support_payload(event, now=self.NOW)
+        self.assertEqual(payload['to'], self.USER)
+        self.assertEqual(payload['text']['body'], whatsapp.HELP_TEXT)
+        self.assertFalse(whatsapp.LIVE_SEND_ENABLED)
+        with self.assertRaises(RuntimeError):
+            whatsapp.send_message(payload)
+        with self.assertRaises(ValueError):
+            whatsapp.preview_support_payload(event, now=self.NOW+86400)
+
+    def test_end_to_end_simulation(self):
+        with dispatcher.Dispatcher({self.USER: ['DEMO']}, loader=lambda c: demo(), builder=self.build) as d:
+            s = session.Session(d)
+            s.start()
+            a = self.adapter(s)
+            result = a.simulate(*self.signed(self.event()))[0]
+            self.assertEqual(result['status'], 'REVIEW_READY')
+            self.assertEqual(result['guide']['excerpts'][0]['page'], 4)
+            self.assertEqual(a.simulate(*self.signed(self.event()))[0]['status'], 'DUPLICATE')
+            s.close()
+
+    def test_unauthorized_and_modes(self):
+        with dispatcher.Dispatcher({}, loader=never) as d:
+            s = session.Session(d)
+            s.start()
+            a = self.adapter(s)
+            self.assertEqual(a.simulate(*self.signed(self.event()))[0]['status'], 'REJECTED')
+            self.assertEqual(a.simulate(*self.signed(self.event(text={'body':'/live_exam DEMO Gravity'})))[0]['status'], 'IGNORED')
+            s.close()
+
+    def test_unapproved_course(self):
+        data = {'course_id':'DEMO','pages':[page(1,'Gravity',False)]}
+        with dispatcher.Dispatcher({self.USER:['DEMO']}, loader=lambda c:data) as d:
+            s = session.Session(d)
+            s.start()
+            r = self.adapter(s).simulate(*self.signed(self.event()))[0]
+            self.assertEqual(r['status'], 'NO_APPROVED_SOURCE')
+            self.assertEqual(r['guide']['excerpts'], [])
+            s.close()
+
+
+class SessionTests(unittest.TestCase):
+    def make(self):
+        return dispatcher.Dispatcher({'alice':['DEMO']}, loader=lambda c:{'course_id':'DEMO','pages':[page(1,'Gravity',False)]})
+
+    def request(self, n='r1'):
+        return dispatcher.StudyRequest(n, 'DEMO', 'Gravity')
+
+    def test_manual_lifecycle(self):
+        with self.make() as d:
+            s = session.Session(d)
+            self.assertFalse(s.active)
+            self.assertEqual(s.process('alice',self.request())['status'],'STOPPED')
+            s.start()
+            self.assertTrue(s.active)
+            self.assertEqual(s.process('alice',self.request())['status'],'NO_APPROVED_SOURCE')
+            s.stop()
+            self.assertEqual(s.process('alice',self.request('r2'))['status'],'STOPPED')
+            s.start()
+            self.assertEqual(s.process('alice',self.request())['status'],'DUPLICATE')
+            s.close()
+            with self.assertRaises(RuntimeError): s.start()
+
+    def test_replay_capacity_and_expiry(self):
+        now = [100]
+        with self.make() as d:
+            s = session.Session(d, clock=lambda:now[0], replay_limit=1, replay_ttl=10)
+            s.start()
+            self.assertEqual(s.process('alice',self.request())['status'],'NO_APPROVED_SOURCE')
+            self.assertEqual(s.process('alice',self.request('r2'))['status'],'REPLAY CAPACITY')
+            now[0] += 10
+            self.assertEqual(s.process('alice',self.request('r2'))['status'],'NO_APPROVED_SOURCE')
+            s.close()
+
+    def test_stop_during_work(self):
+        from threading import Event
+        from concurrent.futures import ThreadPoolExecutor
+        gate, started = Event(), Event()
+        def load(course):
+            started.set()
+            if not gate.wait(5): raise TimeoutError()
+            return {'course_id':'DEMO','pages':[page(1,'Gravity',False)]}
+        with dispatcher.Dispatcher({'alice':['DEMO']},loader=load) as d, ThreadPoolExecutor(1) as pool:
+            s = session.Session(d)
+            s.start()
+            f = pool.submit(s.process,'alice',self.request())
+            try:
+                self.assertTrue(started.wait(3))
+                s.stop()
+                s.start()
+            finally:
+                gate.set()
+            self.assertEqual(f.result(5),{'status':'STOPPED','guide':None})
+            s.close()
+
+    def test_invalid_limits(self):
+        with self.make() as d:
+            for kwargs in ({'replay_limit':0},{'replay_ttl':0},{'result_timeout':True}):
+                with self.assertRaises(ValueError): session.Session(d,**kwargs)
+
+
+class RealWhatsAppSandboxTests(WhatsAppTests):
+    # The inherited cases run in the central suite only; this class is not
+    # included directly in the real-model suite (see main).
+    def test_local_model_through_signed_simulation(self):
+        with dispatcher.Dispatcher({self.USER:['DEMO']}, loader=lambda c:demo()) as d:
+            s = session.Session(d)
+            s.start()
+            r = self.adapter(s).simulate(*self.signed(self.event()))[0]
+            self.assertEqual(r['status'],'REVIEW_READY')
+            self.assertEqual(r['guide']['excerpts'],[{'page':4,'text':demo()['pages'][3]['text']}])
+            s.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--unit-only', action='store_true')
     group.add_argument('--real-model', action='store_true')
     args = parser.parse_args()
-    classes = [RealModelTests, RealDispatcherTests] if args.real_model else [VisionTests, StudyTests, VerificationTests, DispatcherTests]
+    classes = [RealModelTests, RealDispatcherTests] if args.real_model else [VisionTests, StudyTests, VerificationTests, DispatcherTests, WhatsAppTests, SessionTests]
     if not args.unit_only and not args.real_model:
         classes.append(RepositoryTests)
     suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in classes)
+    if args.real_model:
+        suite.addTest(RealWhatsAppSandboxTests('test_local_model_through_signed_simulation'))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     print('CENTRAL TESTS:', 'PASS' if result.wasSuccessful() else 'FAIL')
     print('SCIENTIFIC REVIEW: PENDING; PRODUCTION: NOT APPROVED')
