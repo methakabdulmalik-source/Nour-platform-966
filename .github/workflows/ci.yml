@@ -1,304 +1,65 @@
-
-name: Nour Platform - A.2.6 Final Validation
+name: Nour Platform - Central Validation
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '**.py'
+      - 'requirements.txt'
+      - 'courses/**'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: nour-validation-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-
+        with:
+          persist-credentials: false
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
-
+          python-version: '3.11'
       - name: Install dependencies
         run: |
           python -m pip install -r requirements.txt
           python -m pip check
-
+          sudo apt-get update -qq
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng fonts-dejavu-core
+          tesseract --list-langs
       - name: Check Python syntax
+        run: python -m compileall -q -x '(/\.git/|/courses/)' .
+      - name: Central regression and OCR tests
+        run: python test_system.py
+      - name: Start local model
         run: |
-          python -m py_compile config.py knowledge.py retrieval.py
-
-      - name: A.1 Configuration and PDF validation
-        run: |
-          python config.py --check-all
-
-      - name: A.2.2 Library validation
-        run: |
-          python -c "import pymupdf; import pypdf; print('LIBRARIES: PASS')"
-
-      - name: A.2.3 PDF classification and audit
-        run: |
-          python knowledge.py --course SLM183
-
-      - name: A.2.3 Verify classification
-        run: |
-          python - <<'PY'
-          import json
-          from config import CACHE_DIR
-
-          path = CACHE_DIR / "SLM183_knowledge.json"
-          data = json.loads(path.read_text(encoding="utf-8"))
-
-          assert data["stage"] == "A.2.3"
-          assert data["revision"] == "A.2.3.1"
-          assert data["course_id"] == "SLM183"
-          assert data["total_pages"] == 29
-          assert len(data["pages"]) == 29
-
-          assert data["classification_summary"] == {
-              "previous_exams": 27,
-              "references": 1,
-              "textbook": 1
-          }
-
-          assert [
-              p["page"] for p in data["pages"]
-          ] == list(range(1, 30))
-
-          assert all(
-              p["classification"] == "previous_exams"
-              for p in data["pages"][:27]
-          )
-
-          assert data["pages"][27]["classification"] == "references"
-          assert data["pages"][28]["classification"] == "textbook"
-
-          print("PAGE COUNT: PASS")
-          print("PAGE ORDER: PASS")
-          print("CLASSIFICATION: PASS")
-          print("UNKNOWN PAGES: 0")
-          print("HUMAN REVIEW: REQUIRED")
-          PY
-
-      - name: A.2.4 Retrieval regression test
-        run: |
-          python retrieval.py --self-test
-
-      - name: A.2.5.1 Local AI configuration
-        run: |
-          python - <<'PY'
-          import retrieval
-
-          assert retrieval.REVISION == "A.2.5.1"
-          assert retrieval.MODEL == "qwen2.5:1.5b"
-          assert callable(retrieval.local_select)
-          assert callable(retrieval.study_material)
-
-          print("MODEL CONFIGURATION: PASS")
-          print("LOCAL AI INTERFACE: PASS")
-          PY
-
-      - name: A.2.6 Source integrity and isolation
-        run: |
-          python - <<'PY'
-          import json
-          from config import (
-              CACHE_DIR,
-              get_course_pdf,
-              calculate_sha256
-          )
-          from retrieval import search, study_material
-
-          path = CACHE_DIR / "SLM183_knowledge.json"
-          data = json.loads(path.read_text(encoding="utf-8"))
-          pdf = get_course_pdf("SLM183")
-
-          assert data["sha256"] == calculate_sha256(pdf)
-
-          assert all(
-              p["classification_verified"] is False
-              for p in data["pages"]
-          )
-
-          assert not search(
-              data, "SLM183", "الكتابة"
-          )
-
-          def forbidden_call(*args):
-              raise AssertionError("Unapproved source")
-
-          assert not study_material(
-              data,
-              "SLM183",
-              "الكتابة",
-              forbidden_call
-          )
-
-          try:
-              search(data, "OTHER", "Writing")
-          except ValueError:
-              pass
-          else:
-              raise AssertionError("Course isolation failed")
-
-          print("PDF SHA256: PASS")
-          print("COURSE ISOLATION: PASS")
-          print("SOURCE PROTECTION: PASS")
-          print("UNAPPROVED MODEL CALL BLOCKED: PASS")
-          PY
-
-      - name: A.2.6 Start local Ollama engine
-        run: |
-          docker run -d \
-            --name nour-ollama \
-            -e OLLAMA_NO_CLOUD=1 \
-            -p 127.0.0.1:11434:11434 \
-            ollama/ollama:latest
-
+          docker run -d --name nour-ollama -e OLLAMA_NO_CLOUD=1 \
+            -p 127.0.0.1:11434:11434 ollama/ollama:latest
           for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:11434/api/tags; then
-              echo "OLLAMA ENGINE: PASS"
-              exit 0
-            fi
+            if curl -fsS http://127.0.0.1:11434/api/tags; then exit 0; fi
             sleep 2
           done
-
-          echo "OLLAMA STARTUP: FAIL"
           exit 1
-
-      - name: A.2.6 Download Qwen model
+      - name: Download model and record version
         run: |
           docker exec nour-ollama ollama pull qwen2.5:1.5b
           docker exec nour-ollama ollama list
-
-      - name: A.2.6 Real model smoke test
+          docker image inspect ollama/ollama:latest --format '{{json .RepoDigests}}'
+      - name: Real local model regression tests
         run: |
-          time python retrieval.py --local-smoke-test
-
-      - name: A.2.6 Bilingual educational validation
-        run: |
-          python - <<'PY'
-          import time
-          import statistics
-          from retrieval import study_material
-
-          def page(number, text, verified=True):
-              return {
-                  "page": number,
-                  "classification": "textbook",
-                  "classification_verified": verified,
-                  "needs_review": not verified,
-                  "text": text,
-              }
-
-          data = {
-              "course_id": "DEMO",
-              "pages": [
-                  page(
-                      1,
-                      "التخطيط يساعد على تنظيم الأفكار قبل الكتابة."
-                  ),
-                  page(
-                      2,
-                      "Photosynthesis is a process used by plants."
-                  ),
-                  page(
-                      3,
-                      "التبخر تحول الماء إلى بخار."
-                  ),
-                  page(
-                      4,
-                      "Gravity attracts objects toward Earth."
-                  ),
-                  page(
-                      5,
-                      "التخطيط Photosynthesis",
-                      False
-                  )
-              ]
-          }
-
-          cases = [
-              ("التَّخطيط", 1),
-              ("PHOTOSYNTHESIS", 2),
-              ("التبخر", 3),
-              ("Gravity", 4),
-              ("التخطيط", 1),
-              ("Gravity", 4),
-          ]
-
-          durations = []
-          passed = 0
-
-          for number, (topic, expected) in enumerate(cases, 1):
-
-              start = time.perf_counter()
-
-              result = study_material(
-                  data, "DEMO", topic
-              )
-
-              elapsed = time.perf_counter() - start
-              durations.append(elapsed)
-
-              original = data["pages"][expected - 1]
-
-              assert result == [{
-                  "page": expected,
-                  "text": original["text"]
-              }], f"CASE {number}: FAIL"
-
-              passed += 1
-
-              print(
-                  f"CASE {number}: PASS | "
-                  f"TIME={elapsed:.3f}s"
-              )
-
-          def forbidden_call(*args):
-              raise AssertionError("Unexpected model call")
-
-          assert not study_material(
-              data, "DEMO", "astronomy",
-              forbidden_call
-          )
-
-          assert not study_material(
-              data, "DEMO", "المغناطيسية",
-              forbidden_call
-          )
-
-          print("=" * 50)
-          print(f"REAL MODEL CASES: {passed}/{len(cases)}")
-          print("ARABIC RETRIEVAL: PASS")
-          print("ENGLISH RETRIEVAL: PASS")
-          print("SOURCE FIDELITY: PASS")
-          print("NO MATCH PROTECTION: PASS")
-          print(f"MIN TIME: {min(durations):.3f}s")
-          print(f"AVG TIME: {statistics.mean(durations):.3f}s")
-          print(f"MAX TIME: {max(durations):.3f}s")
-          print("A.2.6 BILINGUAL VALIDATION: PASS")
-          print("=" * 50)
-          PY
-
-      - name: A.2.6 Technical acceptance report
-        run: |
-          echo "========================================"
-          echo "NOUR PLATFORM - V5.1"
-          echo "A.1 TECHNICAL VALIDATION: PASS"
-          echo "A.2 PDF EXTRACTION: PASS"
-          echo "A.2 CLASSIFICATION: PASS"
-          echo "A.2 RETRIEVAL: PASS"
-          echo "A.2 REAL LOCAL MODEL: PASS"
-          echo "A.2 SOURCE PROTECTION: PASS"
-          echo "A.2 TECHNICAL VALIDATION: PASS"
-          echo "SCIENTIFIC REVIEW: PENDING"
-          echo "PRODUCTION READINESS: NOT APPROVED"
-          echo "========================================"
-
-      - name: A.2.6 Cleanup local engine
+          python retrieval.py --local-smoke-test
+          python test_system.py --real-model
+      - name: Cleanup local engine
         if: always()
         run: |
           if docker container inspect nour-ollama >/dev/null 2>&1; then
