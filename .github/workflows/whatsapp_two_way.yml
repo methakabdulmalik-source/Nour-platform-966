@@ -1,0 +1,181 @@
+name: Nour - WhatsApp Two-Way Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nour-whatsapp-two-way-sandbox
+  cancel-in-progress: false
+
+jobs:
+  two-way-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - name: Install verified temporary HTTPS tunnel
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 60 https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared-nour"
+          echo "97bb3b02d23a5980fc9c15a1a270e692da1923f103f920d5b16d4931d5ab55e7  $RUNNER_TEMP/cloudflared-nour" | sha256sum -c -
+          chmod 700 "$RUNNER_TEMP/cloudflared-nour"
+      - name: Receive one message and send one fixed reply
+        env:
+          D360_API_KEY: ${{ secrets.D360_API_KEY }}
+          D360_PHONE: ${{ secrets.D360_PHONE }}
+        run: |
+          python3 -u - <<'PYCODE'
+          import http.client
+          import http.server
+          import json
+          import os
+          import re
+          import secrets
+          import subprocess
+          import tempfile
+          import threading
+          import time
+          import urllib.request
+
+          HOST = 'waba-sandbox.360dialog.io'
+          COMMAND = 'NOUR TEST'
+          REPLY = 'Nour-platform-966 - Two-way WhatsApp test: PASS'
+
+
+          def matching_message(data, phone, earliest):
+              try:
+                  for entry in data['entry']:
+                      for change in entry['changes']:
+                          if change.get('field') != 'messages':
+                              continue
+                          for msg in change['value'].get('messages', []):
+                              if (msg.get('type') == 'text'
+                                  and msg.get('from') == phone
+                                  and msg.get('text', {}).get('body') == COMMAND
+                                  and isinstance(msg.get('id'), str) and msg['id']
+                                  and earliest <= int(msg['timestamp']) <= time.time() + 60):
+                                  return True
+              except (KeyError, TypeError, ValueError, AttributeError):
+                  return False
+              return False
+
+
+          def make_handler(path, phone, earliest, received):
+              class Handler(http.server.BaseHTTPRequestHandler):
+                  def log_message(self, *args):
+                      pass  # Never log phone, payload, or private webhook path.
+
+                  def setup(self):
+                      super().setup()
+                      self.connection.settimeout(5)
+
+                  def finish_status(self, status):
+                      self.send_response(status)
+                      self.send_header('Content-Length', '0')
+                      self.end_headers()
+
+                  def do_GET(self):
+                      self.finish_status(200 if secrets.compare_digest(self.path, path) else 404)
+
+                  def do_POST(self):
+                      if not secrets.compare_digest(self.path, path):
+                          self.finish_status(404)
+                          return
+                      try:
+                          size = int(self.headers.get('Content-Length', '0'))
+                          if not 0 < size <= 65536:
+                              self.finish_status(413)
+                              return
+                          data = json.loads(self.rfile.read(size))
+                      except (ValueError, OSError):
+                          self.finish_status(400)
+                          return
+                      self.finish_status(200)
+                      if matching_message(data, phone, earliest):
+                          received.set()
+              return Handler
+
+
+          def api(path, key, payload):
+              conn = http.client.HTTPSConnection(HOST, timeout=20)
+              try:
+                  conn.request('POST', path, json.dumps(payload), {
+                      'D360-API-KEY': key, 'Content-Type': 'application/json'})
+                  response = conn.getresponse()
+                  response.read(65536)  # Do not print provider body or identifiers.
+                  return response.status
+              finally:
+                  conn.close()
+
+
+          def run():
+              key = os.environ.pop('D360_API_KEY', '').strip()
+              phone = os.environ.pop('D360_PHONE', '').strip()
+              if not key or not re.fullmatch(r'967[0-9]{9}', phone):
+                  raise SystemExit('INVALID SECRETS')
+              path = '/hook/' + secrets.token_urlsafe(32)
+              received = threading.Event()
+              server = http.server.HTTPServer(('127.0.0.1', 0),
+                  make_handler(path, phone, time.time() - 5, received))
+              thread = threading.Thread(target=server.serve_forever, daemon=True)
+              thread.start()
+              tunnel = None
+              with tempfile.TemporaryFile() as log:
+                  try:
+                      binary = os.path.join(os.environ['RUNNER_TEMP'], 'cloudflared-nour')
+                      tunnel = subprocess.Popen([binary, 'tunnel', '--no-autoupdate',
+                          '--protocol', 'http2', '--url', 'http://127.0.0.1:' + str(server.server_port)],
+                          stdout=log, stderr=log, env={'PATH': os.environ['PATH'], 'HOME': os.environ['HOME']})
+                      deadline = time.monotonic() + 80
+                      base = None
+                      while time.monotonic() < deadline and tunnel.poll() is None:
+                          log.seek(0)
+                          found = re.search(rb'https://[a-z0-9-]+\.trycloudflare\.com', log.read())
+                          if found:
+                              base = found.group().decode('ascii')
+                              try:
+                                  with urllib.request.urlopen(base + path, timeout=5) as result:
+                                      if result.status == 200:
+                                          break
+                              except (OSError, ValueError):
+                                  pass
+                          time.sleep(2)
+                      else:
+                          raise SystemExit('TEMPORARY HTTPS TUNNEL: FAIL')
+                      print('TEMPORARY HTTPS TUNNEL: PASS', flush=True)
+                      status = api('/v1/configs/webhook', key, {'url': base + path})
+                      print('WEBHOOK HTTP STATUS:', status, flush=True)
+                      if status != 200:
+                          raise SystemExit('WEBHOOK SETUP: FAIL')
+                      print('WEBHOOK SETUP: PASS', flush=True)
+                      print('READY - SEND NOUR TEST TO SANDBOX NOW', flush=True)
+                      if not received.wait(300):
+                          raise SystemExit('INBOUND MESSAGE: TIMEOUT')
+                      print('INBOUND MESSAGE: PASS', flush=True)
+                      status = api('/v1/messages', key, {
+                          'messaging_product': 'whatsapp', 'recipient_type': 'individual',
+                          'to': phone, 'type': 'text', 'text': {'body': REPLY}})
+                      print('REPLY HTTP STATUS:', status, flush=True)
+                      if status not in (200, 201):
+                          raise SystemExit('AUTOMATIC REPLY: FAIL')
+                      print('AUTOMATIC REPLY API: PASS', flush=True)
+                      print('DELIVERY: CONFIRM ON YOUR PHONE', flush=True)
+                  finally:
+                      if tunnel is not None:
+                          tunnel.terminate()
+                          try:
+                              tunnel.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              tunnel.kill()
+                              tunnel.wait()
+                      server.shutdown()
+                      server.server_close()
+                      print('TEMPORARY RECEIVER: STOPPED', flush=True)
+
+          if __name__ == '__main__':
+              try:
+                  run()
+              except Exception as exc:
+                  raise SystemExit('TEST ERROR: ' + type(exc).__name__) from None
+          PYCODE
