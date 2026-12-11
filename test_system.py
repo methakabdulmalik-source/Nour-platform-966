@@ -8,6 +8,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 import vision
 import solver
+import verifier
+import dispatcher
 
 
 def page(n, text, verified=True, category='textbook'):
@@ -199,13 +201,192 @@ class RealModelTests(unittest.TestCase):
         print(f'REAL MODEL LATENCY: min={min(times):.3f}s avg={statistics.mean(times):.3f}s max={max(times):.3f}s')
 
 
+class VerificationTests(unittest.TestCase):
+    def valid(self):
+        data = demo()
+        guide = solver.build_study_guide(data, 'DEMO', 'Gravity', retriever=lambda *a: [
+            {'page': 4, 'text': data['pages'][3]['text']}])
+        return data, guide
+
+    def test_verified_copy(self):
+        data, guide = self.valid()
+        result = verifier.verify_guide(data, 'DEMO', 'Gravity', guide)
+        self.assertEqual(result, guide)
+        guide['excerpts'][0]['text'] = 'tampered'
+        self.assertNotEqual(result, guide)
+
+    def test_reject_fabrication(self):
+        data, guide = self.valid()
+        guide['excerpts'][0]['text'] += ' invented'
+        with self.assertRaises(ValueError):
+            verifier.verify_guide(data, 'DEMO', 'Gravity', guide)
+
+    def test_reject_unapproved_and_exam_pages(self):
+        data, guide = self.valid()
+        for n in (5, 6, 99, True):
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                guide['excerpts'] = [{'page': n, 'text': 'Gravity'}]
+                verifier.verify_guide(data, 'DEMO', 'Gravity', guide)
+
+    def test_reject_mismatch(self):
+        data, guide = self.valid()
+        for course, topic in [('OTHER', 'Gravity'), ('DEMO', 'Writing')]:
+            with self.subTest(course=course, topic=topic), self.assertRaises(ValueError):
+                verifier.verify_guide(data, course, topic, guide)
+
+    def test_reject_extra_answer_and_prompts(self):
+        data, guide = self.valid()
+        for patch in ({'answer': 'invented'}, {'study_prompts': ['invented']}, {'status': 'NO_MATCH'}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                verifier.verify_guide(data, 'DEMO', 'Gravity', dict(guide, **patch))
+
+    def test_reject_duplicate_excerpt(self):
+        data, guide = self.valid()
+        guide['excerpts'] *= 2
+        with self.assertRaises(ValueError):
+            verifier.verify_guide(data, 'DEMO', 'Gravity', guide)
+
+    def test_reject_bad_page_count(self):
+        data, guide = self.valid()
+        data['total_pages'] = 99
+        with self.assertRaises(ValueError):
+            verifier.verify_guide(data, 'DEMO', 'Gravity', guide)
+
+    def test_no_approved_sources(self):
+        data = {'course_id': 'DEMO', 'pages': [page(1, 'Gravity', False)]}
+        guide = solver.build_study_guide(data, 'DEMO', 'Gravity', retriever=never)
+        self.assertEqual(verifier.verify_guide(data, 'DEMO', 'Gravity', guide)['status'], 'NO_APPROVED_SOURCE')
+
+
+class DispatcherTests(unittest.TestCase):
+    def load(self, course):
+        return {'course_id': course, 'pages': [page(1, f'{course} Gravity')]}
+
+    def build(self, data, course, topic):
+        return solver.build_study_guide(data, course, topic, retriever=lambda *a: [
+            {'page': 1, 'text': data['pages'][0]['text']}])
+
+    def make(self, **kw):
+        defaults = dict(loader=self.load, builder=self.build)
+        defaults.update(kw)
+        return dispatcher.Dispatcher({'alice': ['A'], 'bob': ['B'], 'carol': ['A']}, **defaults)
+
+    def req(self, course='A', request_id='r1', mode='review', topic='Gravity'):
+        return dispatcher.StudyRequest(request_id, course, topic, mode)
+
+    def test_authorization(self):
+        with self.make(loader=never) as d:
+            for principal, request in [('stranger', self.req()), ('alice', self.req('B')),
+                                       ('alice', self.req(mode='live_exam')), ('alice', self.req(topic=' ')),
+                                       ('alice', self.req('../A')), ('alice', self.req(request_id=' '))]:
+                with self.subTest(principal=principal, request=request), self.assertRaises(dispatcher.RequestRejected):
+                    d.submit(principal, request)
+
+    def test_parallel_course_isolation(self):
+        from threading import Barrier
+        gate = Barrier(2, timeout=5)
+        def builder(data, course, topic):
+            gate.wait()
+            return self.build(data, course, topic)
+        with self.make(builder=builder) as d:
+            a = d.submit('alice', self.req())
+            b = d.submit('bob', self.req('B', mode='practice'))
+            ra, rb = a.result(6), b.result(6)
+            self.assertEqual(ra['guide']['excerpts'][0]['text'], 'A Gravity')
+            self.assertEqual(rb['guide']['excerpts'][0]['text'], 'B Gravity')
+            self.assertEqual(rb['mode'], 'practice')
+
+    def test_busy_duplicate_and_capacity(self):
+        from threading import Event
+        gate, started = Event(), Event()
+        def builder(data, course, topic):
+            started.set()
+            if not gate.wait(5):
+                raise TimeoutError()
+            return self.build(data, course, topic)
+        with self.make(builder=builder, max_workers=1, max_pending=2) as d:
+            try:
+                a = d.submit('alice', self.req())
+                self.assertTrue(started.wait(3))
+                with self.assertRaisesRegex(dispatcher.RequestRejected, 'DUPLICATE'):
+                    d.submit('alice', self.req())
+                with self.assertRaisesRegex(dispatcher.RequestRejected, 'BUSY'):
+                    d.submit('alice', self.req(request_id='r2'))
+                b = d.submit('bob', self.req('B'))
+                with self.assertRaisesRegex(dispatcher.RequestRejected, 'QUEUE FULL'):
+                    d.submit('carol', self.req())
+                self.assertTrue(b.cancel())
+                c = d.submit('carol', self.req())
+            finally:
+                gate.set()
+            self.assertEqual(a.result(6)['status'], 'REVIEW_READY')
+            self.assertEqual(c.result(6)['status'], 'REVIEW_READY')
+            self.assertEqual(d.submit('alice', self.req(request_id='r3')).result(6)['status'], 'REVIEW_READY')
+
+    def test_error_isolated_and_redacted(self):
+        def loader(course):
+            if course == 'A':
+                raise RuntimeError('PRIVATE DATA')
+            return self.load(course)
+        with self.make(loader=loader) as d:
+            a = d.submit('alice', self.req()).result(5)
+            b = d.submit('bob', self.req('B')).result(5)
+            self.assertEqual(a['status'], 'ERROR')
+            self.assertIsNone(a['guide'])
+            self.assertNotIn('PRIVATE DATA', str(a))
+            self.assertEqual(b['status'], 'REVIEW_READY')
+            self.assertEqual(d.submit('alice', self.req()).result(5)['status'], 'ERROR')
+
+    def test_reject_builder_source_mutation(self):
+        def builder(data, course, topic):
+            data['pages'][0]['text'] = 'fabricated'
+            return self.build(data, course, topic)
+        with self.make(builder=builder) as d:
+            self.assertEqual(d.submit('alice', self.req()).result(5)['status'], 'ERROR')
+
+    def test_closed(self):
+        d = self.make()
+        d.close()
+        with self.assertRaisesRegex(dispatcher.RequestRejected, 'CLOSED'):
+            d.submit('alice', self.req())
+
+    def test_default_solver_wiring(self):
+        from unittest.mock import patch
+        data = {'course_id': 'A', 'pages': [page(1, 'Gravity', False)]}
+        with patch.object(solver, 'load_course', return_value=data) as loader:
+            with dispatcher.Dispatcher({'alice': ['A']}) as d:
+                self.assertEqual(d.submit('alice', self.req()).result(5)['status'], 'NO_APPROVED_SOURCE')
+            loader.assert_called_once_with('A')
+
+    def test_permissions_snapshot(self):
+        rules = {'alice': ['A']}
+        with dispatcher.Dispatcher(rules, loader=self.load, builder=self.build) as d:
+            rules['alice'].append('B')
+            with self.assertRaises(dispatcher.RequestRejected):
+                d.submit('alice', self.req('B'))
+
+    def test_bad_capacity(self):
+        for kw in ({'max_workers': 0}, {'max_pending': 1}, {'max_workers': True}, {'max_pending': 129}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                self.make(**kw)
+
+
+class RealDispatcherTests(unittest.TestCase):
+    def test_local_model_through_dispatcher(self):
+        with dispatcher.Dispatcher({'learner': ['DEMO']}, loader=lambda c: demo()) as d:
+            req = dispatcher.StudyRequest('model-1', 'DEMO', 'Gravity', 'practice')
+            result = d.submit('learner', req).result(130)
+            self.assertEqual(result['status'], 'REVIEW_READY')
+            self.assertEqual(result['guide']['excerpts'], [{'page': 4, 'text': demo()['pages'][3]['text']}])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--unit-only', action='store_true')
     group.add_argument('--real-model', action='store_true')
     args = parser.parse_args()
-    classes = [RealModelTests] if args.real_model else [VisionTests, StudyTests]
+    classes = [RealModelTests, RealDispatcherTests] if args.real_model else [VisionTests, StudyTests, VerificationTests, DispatcherTests]
     if not args.unit_only and not args.real_model:
         classes.append(RepositoryTests)
     suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in classes)
