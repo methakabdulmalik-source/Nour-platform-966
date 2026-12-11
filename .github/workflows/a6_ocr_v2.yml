@@ -1,0 +1,404 @@
+name: Nour - A6.2 Hybrid OCR V2 Candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nour-ocr-v2-acceptance
+  cancel-in-progress: false
+jobs:
+  ocr-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUNBUFFERED: '1'
+      OMP_THREAD_LIMIT: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install local OCR dependencies (test only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng fonts-dejavu-core libraqm0 libgl1 libglib2.0-0t64
+          python -m pip install -r requirements.txt 'numpy==1.26.4' 'opencv-contrib-python==4.10.0.84' 'paddlepaddle==3.2.0' 'paddleocr==3.3.2'
+          python -m pip check
+          python -m py_compile vision.py
+          python -c 'import paddle, paddleocr, cv2; print("PaddlePaddle",paddle.__version__,"PaddleOCR",paddleocr.__version__,"OpenCV",cv2.__version__)'
+          tesseract --version
+      - name: Prepare isolated candidate engine and benchmark
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nour_ocr_v2"
+          cat > "$RUNNER_TEMP/nour_ocr_v2/vision_hybrid.py" <<'NOUR_HYBRID_PY'
+          """Experimental offline OCR for authorized study. No solving, networking or messaging.
+          Keep vision.py intact until independent acceptance. All output needs human review.
+          """
+          import argparse
+          import json
+          import math
+          import re
+          import subprocess
+          import tempfile
+          import unicodedata
+          from dataclasses import asdict, dataclass
+          from pathlib import Path
+          from difflib import SequenceMatcher
+          import cv2
+          import numpy as np
+          from PIL import Image, ImageOps
+          import vision
+          
+          VERSION = '2.0-candidate'
+          
+          @dataclass(frozen=True)
+          class Candidate:
+              engine: str
+              text: str
+              confidence: float
+          
+          @dataclass(frozen=True)
+          class HybridResult:
+              text: str
+              mean_word_confidence: float | None
+              word_count: int
+              needs_review: bool
+              engine: str
+              agreement: float | None
+              flags: tuple[str, ...]
+              candidates: tuple[Candidate, ...]
+          
+          
+          def normalized(text):
+              # Preserve digits, case, punctuation, diacritics and symbols; normalize layout whitespace only.
+              return ' '.join(re.sub(r'[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]', '', unicodedata.normalize('NFC', text)).split())
+          
+          
+          def similarity(a, b):
+              return SequenceMatcher(None, normalized(a), normalized(b), autojunk=False).ratio()
+          
+          
+          def choose(candidates):
+              candidates = tuple(c for c in candidates if normalized(c.text))
+              if not candidates:
+                  return HybridResult('', None, 0, True, 'none', None, ('NO_TEXT',), ())
+              # Favor complete readings, then corroboration. Confidence is only a heuristic,
+              # not calibrated accuracy; never present it as a probability of correctness.
+              largest = max(len(normalized(c.text)) for c in candidates)
+              def rank(c):
+                  peers = [similarity(c.text, p.text) for p in candidates if p is not c]
+                  return (.55 * len(normalized(c.text))/largest + .30 * (sum(peers)/len(peers) if peers else 0)
+                          + .15 * c.confidence/100)
+              best = max(candidates, key=rank)
+              independent = [similarity(best.text, c.text) for c in candidates
+                             if c.engine.split(':')[0] != best.engine.split(':')[0]]
+              agreement = max(independent) if independent else None
+              flags = ['HUMAN_REVIEW_REQUIRED']
+              if agreement is None: flags.append('SECOND_ENGINE_MISSING')
+              elif agreement < .99: flags.append('ENGINE_DISAGREEMENT')
+              if any(len(normalized(c.text)) < .9 * largest for c in candidates): flags.append('POSSIBLE_MISSING_TEXT')
+              if best.confidence < 85: flags.append('LOW_ENGINE_SCORE')
+              return HybridResult(best.text, round(best.confidence,2), len(best.text.split()), True,
+                                  best.engine, agreement, tuple(flags), candidates)
+          
+          
+          def preprocess(path):
+              path = Path(path)
+              if not path.is_file() or not 0 < path.stat().st_size <= vision.MAX_BYTES:
+                  raise ValueError('INVALID IMAGE SIZE OR PATH')
+              with Image.open(path) as src:
+                  if src.format not in {'PNG','JPEG','WEBP'} or getattr(src,'n_frames',1) != 1:
+                      raise ValueError('UNSUPPORTED IMAGE FORMAT')
+                  if src.width * src.height > vision.MAX_PIXELS: raise ValueError('IMAGE LIMIT EXCEEDED')
+                  img = ImageOps.exif_transpose(src).convert('RGBA')
+                  white = Image.new('RGBA', img.size, 'white'); white.alpha_composite(img)
+                  gray = np.asarray(ImageOps.autocontrast(white.convert('L')))
+              # Bounded working image; avoid expensive transforms on large input.
+              h,w = gray.shape
+              scale = min(1.0, 2600/max(h,w))
+              if scale < 1: gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+              elif w < 1000 and max(h,w)*2 <= 2600: gray = cv2.resize(gray,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
+              # Only deskew small angles. Projection scoring is on a reduced preview.
+              preview = gray
+              if max(gray.shape)>900:
+                  factor=900/max(gray.shape); preview=cv2.resize(gray,None,fx=factor,fy=factor,interpolation=cv2.INTER_AREA)
+              _, ink = cv2.threshold(preview,0,255,cv2.THRESH_BINARY_INV+cv2.THRESH_OTSU)
+              def rotate(a, angle, border):
+                  hh,ww=a.shape; m=cv2.getRotationMatrix2D(((ww-1)/2,(hh-1)/2),angle,1)
+                  return cv2.warpAffine(a,m,(ww,hh),flags=cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=border)
+              angle=0
+              if .002 < np.count_nonzero(ink)/ink.size < .45:
+                  def score(a):
+                      rows=np.sum(rotate(ink,a,0).astype(np.float32)/255,axis=1)
+                      return float(np.sum(np.diff(rows)**2))
+                  base=score(0); trial=max(range(-8,9),key=score)
+                  if score(trial)>base*1.12: angle=trial
+              # Add margin before rotating to avoid clipping original edges.
+              padded=cv2.copyMakeBorder(gray,100,100,100,100,cv2.BORDER_CONSTANT,value=255)
+              if angle:
+                  # expand again if needed for the diagonal shift
+                  extra=int(max(gray.shape)*.09)
+                  padded=cv2.copyMakeBorder(padded,extra,extra,extra,extra,cv2.BORDER_CONSTANT,value=255)
+                  padded=rotate(padded,angle,255)
+              corrected=cv2.createCLAHE(clipLimit=2.0,tileGridSize=(8,8)).apply(padded)
+              return gray, corrected
+          
+          
+          def tess(image, language, psm, label, directory):
+              path=Path(directory)/f'{label}.png'
+              if not cv2.imwrite(str(path),image): raise RuntimeError('IMAGE WRITE FAILED')
+              proc=subprocess.run(['tesseract',str(path),'stdout','-l',vision.LANGUAGES[language],
+                                   '--psm',str(psm),'tsv'],capture_output=True,text=True,encoding='utf-8',timeout=45)
+              if proc.returncode or len(proc.stdout)>2_000_000: raise RuntimeError('TESSERACT FAILED')
+              r=vision.parse_tsv(proc.stdout)
+              return Candidate('tesseract:'+label,r.text,r.mean_word_confidence or 0)
+          
+          
+          def line_candidate(image, language, directory):
+              # Single-column fallback: detect horizontal text bands, crop whitespace, OCR each band.
+              # This is not a table or multi-column reading-order engine.
+              _,mask=cv2.threshold(image,0,255,cv2.THRESH_BINARY_INV+cv2.THRESH_OTSU)
+              active=(np.count_nonzero(mask,axis=1)>=3).astype(np.uint8)
+              active=cv2.morphologyEx(active[:,None],cv2.MORPH_CLOSE,np.ones((7,1),np.uint8)).ravel()
+              edges=np.flatnonzero(np.diff(np.r_[0,active,0].astype(np.int16)))
+              bands=[]
+              for top,bottom in zip(edges[::2],edges[1::2]):
+                  ys,xs=np.nonzero(mask[top:bottom])
+                  if len(xs)<35 or bottom-top<8 or xs.max()-xs.min()<35: continue
+                  if bottom-top>image.shape[0]*.45: return None
+                  bands.append((top,bottom,int(xs.min()),int(xs.max())+1))
+              if not 2<=len(bands)<=20: return None
+              rows=[]
+              for i,(top,bottom,left,right) in enumerate(bands):
+                  crop=image[max(0,top-3):min(image.shape[0],bottom+3),max(0,left-3):min(image.shape[1],right+3)]
+                  crop=cv2.copyMakeBorder(crop,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
+                  if bottom-top<32: crop=cv2.resize(crop,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
+                  row=tess(crop,language,7,f'line{i}',directory)
+                  if not row.text.strip(): row=tess(crop,language,13,f'rawline{i}',directory)
+                  rows.append(row)
+              rows=[r for r in rows if r.text.strip()]
+              if not rows: return None
+              return Candidate('tesseract:line7','\n'.join(r.text for r in rows),sum(r.confidence for r in rows)/len(rows))
+          
+          
+          class PaddleBackend:
+              """Reuse CPU models. First initialization needs model files; use no student data for downloads."""
+              def __init__(self): self.models={}
+              def __call__(self, image, language):
+                  from paddleocr import PaddleOCR
+                  lang='en' if language=='en' else 'ar'
+                  if lang not in self.models:
+                      self.models[lang]=PaddleOCR(lang=lang,ocr_version='PP-OCRv5',device='cpu',
+                          use_doc_orientation_classify=False,use_doc_unwarping=False,use_textline_orientation=False,
+                          enable_mkldnn=False,cpu_threads=2,text_rec_score_thresh=0.0)
+                  results=list(self.models[lang].predict(cv2.cvtColor(image,cv2.COLOR_GRAY2BGR)))
+                  if len(results)!=1: raise RuntimeError('INVALID PADDLE PAGE COUNT')
+                  obj=results[0].json
+                  if callable(obj): obj=obj()
+                  data=obj.get('res',obj)
+                  texts=data['rec_texts']; scores=data['rec_scores']
+                  if len(texts)!=len(scores) or len(texts)>10000: raise ValueError('INVALID PADDLE RESULT')
+                  rows=[]
+                  for text,score in zip(texts,scores):
+                      score=float(score)
+                      if not isinstance(text,str) or not math.isfinite(score) or not 0<=score<=1:
+                          raise ValueError('INVALID PADDLE RECOGNITION')
+                      if text.strip(): rows.append((text.strip(),score))
+                  return Candidate('paddle:'+lang,'\n'.join(t for t,s in rows),100*sum(s for t,s in rows)/len(rows) if rows else 0)
+          
+          
+          def transcribe(path, language='mixed', paddle=None):
+              if language not in vision.LANGUAGES: raise ValueError('UNSUPPORTED LANGUAGE')
+              gray,corrected=preprocess(path)
+              if int(gray.max())-int(gray.min())<5:
+                  return choose([])
+              with tempfile.TemporaryDirectory(prefix='nour-hybrid-') as tmp:
+                  candidates=[tess(corrected,language,6,'corrected6',tmp),tess(gray,language,11,'original11',tmp),tess(gray,language,6,'original6',tmp)]
+                  lines=line_candidate(corrected,language,tmp)
+                  if lines is not None: candidates.append(lines)
+                  # Whole-page alternative catches layout cases without combining or inventing words.
+                  if max(gray.shape)>700 and abs(len(candidates[0].text)-len(candidates[1].text))>20:
+                      candidates.append(tess(gray,language,3,'original3',tmp))
+              if paddle is not None: candidates.append(paddle(corrected,language))
+              return choose(candidates)
+          
+          
+          def main():
+              p=argparse.ArgumentParser(description=__doc__); p.add_argument('image'); p.add_argument('--language',choices=vision.LANGUAGES,default='mixed'); p.add_argument('--paddle',action='store_true'); a=p.parse_args()
+              print(json.dumps(asdict(transcribe(a.image,a.language,PaddleBackend() if a.paddle else None)),ensure_ascii=False,indent=2))
+          
+          if __name__=='__main__': main()
+          NOUR_HYBRID_PY
+          cat > "$RUNNER_TEMP/nour_ocr_v2/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
+          """Offline OCR benchmark for authorized study. No student data, answering or messaging."""
+          import argparse, hashlib, json, re, statistics, time, unittest
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from PIL import Image, ImageDraw, ImageFont, ImageFilter, features
+          import pymupdf
+          import vision
+          import vision_hybrid as h
+          FONT='/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+          BOLD='/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
+          PDF_SHA='2bbe4fec1044d6ece38c2ddaadb1a8911f78f33d2bdaf2816d77ff828dc73348'
+          REFERENCE='''مقدمة عامة
+          تعد الكتابة عملية معقدة للغاية، حيث تتطلب من الكاتب قبل الشروع فيها
+          أن يحدد الموضوع وأهدافه والجمهور الذي سيتوجه إليه ومدى معرفته
+          وخبرته، كما يحتاج للتخطيط للكتابة قبل البدء في مرحلة الكتابة والتي
+          يحتاج فيها لمراعاة عدد من الجوانب منها:
+          الجانب الفكري: ويشمل: مراعاة وضوح الأفكار وسلامتها، وترابطها،
+          وترتيبها، ومنطقيتها.
+          - الجانب التنظيمي: المقدمة، صلب الموضوع، الخاتمة.
+          - الجانب الأسلوبي: من سلامة الألفاظ، والجمل، والعبارات، والفقرات.
+          - آليات الكتابة: جمال الخط ووضوحه، صحة الرسم الإملائي، استخدام
+          علامات الترقيم، وأدوات الربط.
+          - الجانب الشكلي: مراعاة الهوامش والمسافات وغيرهما'''
+          AR=['المراجعة اليومية تساعد على تنظيم الوقت.','تتكون الفقرة من جمل مترابطة.','يقرأ الطالب النص بتركيز وهدوء.','توضح العناوين ترتيب الأفكار.','تحتاج الكتابة إلى تخطيط ومراجعة.','تحافظ المكتبة على الكتب بعناية.','تساعد الخرائط على تحديد المواقع.','ترتبط الفكرة الرئيسية بالتفاصيل.','تصف الملاحظات خطوات التجربة.','تختلف أشكال الأوراق والأزهار.']
+          EN=['Reading regularly improves study habits.','A paragraph contains related sentences.','The library has many useful books.','A heading identifies the main topic.','Writing requires planning and revision.','The diagram has two labeled parts.','Maps describe the positions of places.','A notebook records observations.','Review the text before discussion.','Plants have different shapes and sizes.']
+          CATEGORIES=('ar_clear','en_clear','mixed_clear','tilted','jpeg')
+          
+          def distance(a,b):
+              row=list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  new=[i]
+                  for j,y in enumerate(b,1): new.append(min(new[-1]+1,row[j]+1,row[j-1]+(x!=y)))
+                  row=new
+              return row[-1]
+          
+          def measure(ref,text):
+              a,b=h.normalized(ref),h.normalized(text)
+              if not a: raise ValueError('EMPTY REFERENCE')
+              return {'char_errors':distance(a,b),'chars':len(a),'word_errors':distance(a.split(),b.split()),'words':len(a.split()),'exact':a==b,'digits_exact':re.findall(r'\d+',a)==re.findall(r'\d+',b)}
+          
+          def fixture(directory,cat,i):
+              a=AR[i%len(AR)]; e=EN[(i*3+1)%len(EN)]
+              ar=[a,f'رقم الملاحظة: {103+i}']; en=[e,f'Note number: {103+i}']
+              if cat=='ar_clear': rows=ar; lang='ar'
+              elif cat=='en_clear': rows=en; lang='en'
+              elif cat=='mixed_clear': rows=[a,e,f'Note number: {103+i}']; lang='mixed'
+              elif i%2: rows=en; lang='en'
+              else: rows=ar; lang='ar'
+              font=ImageFont.truetype(BOLD if i%3==0 else FONT,32+i%5*3)
+              image=Image.new('RGB',(1200,100+len(rows)*80),'white'); draw=ImageDraw.Draw(image)
+              for j,line in enumerate(rows):
+                  rtl=bool(re.search(r'[\u0600-\u06ff]',line))
+                  draw.text((1140 if rtl else 60,45+80*j),line,font=font,fill='black',anchor='rt' if rtl else 'lt',direction='rtl' if rtl else 'ltr')
+              if cat=='tilted': image=image.rotate((-1 if i%2 else 1)*(2+i%5),expand=True,fillcolor='white')
+              if cat=='jpeg': image=image.resize((900,round(image.height*.75))).filter(ImageFilter.GaussianBlur(.5+(i%3)*.15))
+              path=Path(directory)/f'{cat}-{i:02}.{"jpg" if cat=="jpeg" else "png"}'
+              if cat=='jpeg': image.save(path,quality=40+i%4*10)
+              else: image.save(path)
+              return path,lang,'\n'.join(rows)
+          
+          class Checks(unittest.TestCase):
+              def test_normalization(self): self.assertEqual(h.normalized(' A\n  ب 12! '),'A ب 12!')
+              def test_empty(self): self.assertEqual(h.choose([]).flags,('NO_TEXT',))
+              def test_disagreement(self):
+                  r=h.choose([h.Candidate('tesseract:x','Text 123',99),h.Candidate('paddle:en','Text 128',99)])
+                  self.assertIn('ENGINE_DISAGREEMENT',r.flags); self.assertTrue(r.needs_review); self.assertIn(r.text,('Text 123','Text 128'))
+              def test_agreement_not_approval(self):
+                  r=h.choose([h.Candidate('tesseract:x','Same text',99),h.Candidate('paddle:en','Same text',99)])
+                  self.assertEqual(r.agreement,1); self.assertTrue(r.needs_review)
+              def test_missing_engine(self): self.assertIn('SECOND_ENGINE_MISSING',h.choose([h.Candidate('tesseract:x','Words',99)]).flags)
+              def test_missing_text(self): self.assertIn('POSSIBLE_MISSING_TEXT',h.choose([h.Candidate('tesseract:x','One',99),h.Candidate('paddle:en','One two three',99)]).flags)
+              def test_metric(self):
+                  self.assertEqual(measure('A 12','A 13')['char_errors'],1); self.assertFalse(measure('A 12','A 13')['digits_exact']); self.assertFalse(measure('A!','A')['exact'])
+              def test_invalid_path(self):
+                  with self.assertRaises(ValueError): h.transcribe('/nonexistent/nour-test.png')
+              def test_invalid_language(self):
+                  with self.assertRaises(ValueError): h.transcribe('x','invalid')
+              def test_blank(self):
+                  with TemporaryDirectory() as tmp:
+                      p=Path(tmp)/'blank.png'; Image.new('RGB',(300,200),'white').save(p); self.assertEqual(h.transcribe(p).text,'')
+              def test_invalid_format(self):
+                  with TemporaryDirectory() as tmp:
+                      p=Path(tmp)/'file.gif'; Image.new('RGB',(20,20),'white').save(p)
+                      with self.assertRaises(ValueError): h.transcribe(p)
+              def test_second_engine_stub(self):
+                  with TemporaryDirectory() as tmp:
+                      p,lang,ref=fixture(tmp,'en_clear',0)
+                      r=h.transcribe(p,lang,paddle=lambda image,language:h.Candidate('paddle:mock','Study',95))
+                      self.assertTrue(r.needs_review); self.assertTrue(any(c.engine=='paddle:mock' for c in r.candidates))
+          
+          def aggregate(rows):
+              return {'n':len(rows),'cer':sum(x['char_errors'] for x in rows)/sum(x['chars'] for x in rows),'wer':sum(x['word_errors'] for x in rows)/sum(x['words'] for x in rows),'exact':sum(x['exact'] for x in rows),'digits_exact':sum(x['digits_exact'] for x in rows)}
+          
+          def benchmark(count,paddle,pdf,output):
+              if not features.check('raqm'): raise RuntimeError('Arabic shaping support (libraqm) required')
+              backend=h.PaddleBackend() if paddle else None; rows=[]
+              with TemporaryDirectory() as tmp:
+                  def evaluate(cat,path,lang,ref):
+                      t=time.monotonic(); old=vision.transcribe(path,lang); old_s=time.monotonic()-t
+                      t=time.monotonic(); new=h.transcribe(path,lang,paddle=backend); new_s=time.monotonic()-t
+                      if not new.needs_review: raise AssertionError('REVIEW BYPASS')
+                      row={'category':cat,'baseline':measure(ref,old.text),'candidate':measure(ref,new.text),'baseline_s':old_s,'candidate_s':new_s,'engine':new.engine,'flags':new.flags,'agreement':new.agreement,'paddle_nonempty':any(c.engine.startswith('paddle:') for c in new.candidates)}
+                      rows.append(row)
+                      print(f'{cat} {len(rows)} old_CER={row["baseline"]["char_errors"]/row["baseline"]["chars"]:.2%} new_CER={row["candidate"]["char_errors"]/row["candidate"]["chars"]:.2%} engine={new.engine} seconds={new_s:.2f}',flush=True)
+                  for cat in CATEGORIES:
+                      for i in range(count):
+                          path,lang,ref=fixture(tmp,cat,i); evaluate(cat,path,lang,ref)
+                  if pdf:
+                      p=Path(pdf)
+                      if hashlib.sha256(p.read_bytes()).hexdigest()!=PDF_SHA: raise ValueError('COURSE PDF CHANGED: REVIEW REFERENCE')
+                      with pymupdf.open(p) as doc:
+                          path=Path(tmp)/'page29.png'; doc[28].get_pixmap(dpi=150,alpha=False).save(path)
+                      evaluate('course_render',path,'ar',REFERENCE)
+                      tilted=Path(tmp)/'page29_tilt.jpg'
+                      with Image.open(path) as im: im.rotate(1.5,expand=True,fillcolor='white').convert('RGB').save(tilted,quality=70)
+                      evaluate('course_tilt',tilted,'ar',REFERENCE)
+              summary={}
+              for cat in dict.fromkeys(r['category'] for r in rows):
+                  subset=[r for r in rows if r['category']==cat]; a=aggregate([r['baseline'] for r in subset]); b=aggregate([r['candidate'] for r in subset])
+                  target=.01 if cat in ('ar_clear','en_clear') else .02 if cat=='mixed_clear' else .05
+                  passed=b['cer']<=target and b['digits_exact']==b['n'] and b['cer']<=a['cer'] and (not paddle or all(r['paddle_nonempty'] for r in subset))
+                  summary[cat]={'baseline':a,'candidate':b,'target_cer':target,'benchmark_target_met':passed,'median_candidate_s':statistics.median(r['candidate_s'] for r in subset)}
+                  print(f'SUMMARY {cat} n={b["n"]} baseline_CER={a["cer"]:.2%} candidate_CER={b["cer"]:.2%} candidate_WER={b["wer"]:.2%} digits={b["digits_exact"]}/{b["n"]} TARGET={"MET" if passed else "NOT_MET"}',flush=True)
+              target_met=all(v['benchmark_target_met'] for v in summary.values())
+              report={'paddle_real':paddle,'generated_images':count*len(CATEGORIES),'course_images':sum(r['category'].startswith('course_') for r in rows),'summary':summary,'cases':rows,'benchmark_target_met':target_met,'independent_camera_review':'PENDING','production_approval':False}
+              Path(output).write_text(json.dumps(report,indent=2),encoding='utf8')
+              print('BENCHMARK TARGET:', 'MET' if target_met else 'NOT MET'); print('REAL CAMERA VALIDATION: PENDING; PRODUCTION: NOT APPROVED')
+              return 0 if target_met else 2
+          
+          if __name__=='__main__':
+              ap=argparse.ArgumentParser(); ap.add_argument('--count',type=int,default=20); ap.add_argument('--paddle',action='store_true'); ap.add_argument('--pdf'); ap.add_argument('--output',default='ocr_report.json'); ap.add_argument('--checks-only',action='store_true'); a=ap.parse_args()
+              if not 1<=a.count<=20: ap.error('count must be 1..20')
+              suite=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Checks))
+              if not suite.wasSuccessful(): raise SystemExit(1)
+              if not a.checks_only: raise SystemExit(benchmark(a.count,a.paddle,a.pdf,a.output))
+          NOUR_ACCEPTANCE_PY
+          python -m py_compile "$RUNNER_TEMP/nour_ocr_v2/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v2/ocr_v2_acceptance.py"
+      - name: Existing central regression tests
+        run: python test_system.py
+      - name: A6.2 real two-engine benchmark (100 generated images plus course page)
+        run: |
+          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v2/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json"
+      - name: Report metrics even if targets are missed
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])/'ocr_report.json'
+          summary=Path(os.environ['GITHUB_STEP_SUMMARY'])
+          with summary.open('a',encoding='utf-8') as f:
+              f.write('## A6.2 candidate benchmark\n')
+              if not p.exists(): f.write('Benchmark incomplete: see failed step.\n')
+              else:
+                  report=json.loads(p.read_text())
+                  f.write('|Category|Images|Legacy CER|Candidate CER|Candidate WER|Digits exact|Target|\n|---|---:|---:|---:|---:|---:|---|\n')
+                  for category,row in report['summary'].items():
+                      a,b=row['baseline'],row['candidate']
+                      status='MET' if row['benchmark_target_met'] else 'NOT MET'
+                      f.write(f'|{category}|{b["n"]}|{a["cer"]:.2%}|{b["cer"]:.2%}|{b["wer"]:.2%}|{b["digits_exact"]}/{b["n"]}|{status}|\n')
+                  f.write(f'\nBenchmark target met: {report["benchmark_target_met"]}.\n')
+              f.write('\nIndependent real camera validation: PENDING. Production: NOT APPROVED.\n')
+          PY
