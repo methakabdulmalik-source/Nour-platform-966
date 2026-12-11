@@ -1,5 +1,5 @@
 
-name: Nour Platform - A.2.3 Validation
+name: Nour Platform - A.2.4 Validation
 
 on:
   workflow_dispatch:
@@ -28,7 +28,7 @@ jobs:
 
       - name: Check Python syntax
         run: |
-          python -m py_compile config.py knowledge.py
+          python -m py_compile config.py knowledge.py retrieval.py
 
       - name: A.1 Configuration and PDF validation
         run: |
@@ -52,13 +52,63 @@ jobs:
           data = json.loads(path.read_text(encoding="utf-8"))
 
           assert data["stage"] == "A.2.3"
+          assert data["revision"] == "A.2.3.1"
+          assert data["course_id"] == "SLM183"
           assert data["total_pages"] == 29
           assert len(data["pages"]) == 29
-          assert sum(data["classification_summary"].values()) == 29
+
+          assert data["classification_summary"] == {
+              "previous_exams": 27,
+              "references": 1,
+              "textbook": 1
+          }
+
+          assert [
+              p["page"] for p in data["pages"]
+          ] == list(range(1, 30))
+
+          assert all(
+              p["classification"] == "previous_exams"
+              for p in data["pages"][:27]
+          )
+
+          assert data["pages"][27]["classification"] == "references"
+          assert data["pages"][28]["classification"] == "textbook"
 
           print("PAGE COUNT: PASS")
-          print("CLASSIFICATION STRUCTURE: PASS")
-          print("CLASSIFICATION:", data["classification_summary"])
+          print("PAGE ORDER: PASS")
+          print("CLASSIFICATION: PASS")
+          print("UNKNOWN PAGES: 0")
           print("HUMAN REVIEW: REQUIRED")
-          print("A.2.3 TECHNICAL CHECK: PASS")
+          PY
+
+      - name: A.2.4 Retrieval self-test
+        run: |
+          python retrieval.py --self-test
+
+      - name: A.2.4 Source integrity and protection
+        run: |
+          python - <<'PY'
+          import json
+          from config import (
+              CACHE_DIR,
+              get_course_pdf,
+              calculate_sha256
+          )
+          from retrieval import search
+
+          path = CACHE_DIR / "SLM183_knowledge.json"
+          data = json.loads(path.read_text(encoding="utf-8"))
+
+          pdf = get_course_pdf("SLM183")
+
+          assert data["sha256"] == calculate_sha256(pdf)
+
+          assert not search(
+              data, "SLM183", "الكتابة"
+          )
+
+          print("PDF SHA256: PASS")
+          print("UNVERIFIED SOURCE PROTECTION: PASS")
+          print("A.2.4 TECHNICAL VALIDATION: PASS")
           PY
