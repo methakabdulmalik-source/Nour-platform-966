@@ -1,0 +1,248 @@
+name: Nour - A6 Batch 1 Engineering Acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nour-a6-batch1
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Checkout existing project
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install existing requirements and OCR languages
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.txt
+          python -m pip check
+          sudo apt-get update -qq
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng fonts-dejavu-core
+      - name: Existing central regression tests
+        run: python test_system.py
+      - name: A6.1 to A6.4 - PDF, OCR, isolation and simulated load
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/nour_a6_acceptance.py" <<'PYCODE'
+          """Offline acceptance: authorized study, synthetic load, no WhatsApp secrets or sends."""
+          import argparse
+          from concurrent.futures import ThreadPoolExecutor
+          from hashlib import sha256
+          from pathlib import Path
+          from threading import Barrier, Event, Lock
+          from tempfile import TemporaryDirectory
+          import statistics
+          import time
+          import unicodedata
+          import re
+          import unittest
+          import pymupdf
+          from pypdf import PdfReader
+          from PIL import Image
+          import dispatcher
+          import solver
+          import verifier
+          import vision
+          import whatsapp
+
+          PDF = Path('courses/SLM183/combined/complete_course.pdf')
+          EXPECTED_SHA = '2bbe4fec1044d6ece38c2ddaadb1a8911f78f33d2bdaf2816d77ff828dc73348'
+          # Independent reference transcription checked against page 29 visually.
+          REFERENCE = '''مقدمة عامة
+          تعد الكتابة عملية معقدة للغاية، حيث تتطلب من الكاتب قبل الشروع فيها
+          أن يحدد الموضوع وأهدافه والجمهور الذي سيتوجه إليه ومدى معرفته
+          وخبرته، كما يحتاج للتخطيط للكتابة قبل البدء في مرحلة الكتابة والتي
+          يحتاج فيها لمراعاة عدد من الجوانب منها:
+          الجانب الفكري: ويشمل: مراعاة وضوح الأفكار وسلامتها، وترابطها،
+          وترتيبها، ومنطقيتها.
+          الجانب التنظيمي: المقدمة، صلب الموضوع، الخاتمة.
+          الجانب الأسلوبي: من سلامة الألفاظ، والجمل، والعبارات، والفقرات.
+          آليات الكتابة: جمال الخط ووضوحه، صحة الرسم الإملائي، استخدام
+          علامات الترقيم، وأدوات الربط.
+          الجانب الشكلي: مراعاة الهوامش والمسافات وغيرهما'''
+
+          def normalized(text):
+              text = unicodedata.normalize('NFKC', text).casefold()
+              return re.findall(r'[^\W_]+', ''.join(c for c in text if unicodedata.category(c) not in ('Cf','Mn')), re.UNICODE)
+
+
+          def distance(a, b):
+              row = list(range(len(b)+1))
+              for i,x in enumerate(a,1):
+                  new = [i]
+                  for j,y in enumerate(b,1):
+                      new.append(min(new[-1]+1,row[j]+1,row[j-1]+(x!=y)))
+                  row = new
+              return row[-1]
+
+
+          def rates(text):
+              a,b = normalized(REFERENCE),normalized(text)
+              ca,cb=''.join(a),''.join(b)
+              return distance(ca,cb)/len(ca),distance(a,b)/len(a)
+
+
+          def page(n,text,approved=False,category='textbook'):
+              return dict(page=n,text=text,classification=category,classification_verified=approved,needs_review=not approved)
+
+
+          def synthetic(course):
+              return {'course_id':course,'pages':[page(1,f'Writing skills help organize ideas. Example code {course}.',True),page(2,'Writing excluded unreviewed source'),page(3,'Writing excluded practice archive',True,'previous_exams')]}
+
+
+          def mock_builder(data,course,topic):
+              return solver.build_study_guide(data,course,topic,retriever=lambda *args:[{'page':1,'text':data['pages'][0]['text']}])
+
+
+          def run_load(capacity, real=False):
+              users = [f'learner{i:02}' for i in range(50)]
+              courses = [f'DEMO{i:02}' for i in range(50)]
+              gate, lock, barrier = Event(), Lock(), Barrier(50,timeout=15)
+              current=peak=0
+              def builder(data,course,topic):
+                  nonlocal current,peak
+                  with lock:
+                      current+=1; peak=max(peak,current)
+                  try:
+                      if not gate.wait(30): raise TimeoutError('gate')
+                      if real: return solver.build_study_guide(data,course,topic)
+                      time.sleep(0.01)
+                      return mock_builder(data,course,topic)
+                  finally:
+                      with lock: current-=1
+              with dispatcher.Dispatcher({u:[c] for u,c in zip(users,courses)},max_workers=2,max_pending=capacity,loader=synthetic,builder=builder) as engine:
+                  def submit(i):
+                      barrier.wait()
+                      start=time.monotonic()
+                      try:
+                          f=engine.submit(users[i],dispatcher.StudyRequest(f'load{i}',courses[i],'Writing','review'))
+                          return i,f,start,None
+                      except dispatcher.RequestRejected as e:
+                          return i,None,start,str(e)
+                  # Register completion timestamps before allowing any queued work to finish.
+                  finished={}
+                  try:
+                      with ThreadPoolExecutor(max_workers=50) as pool:
+                          outcomes=list(pool.map(submit,range(50)))
+                      accepted=[o for o in outcomes if o[1] is not None]
+                      rejected=[o for o in outcomes if o[1] is None]
+                      for i,f,start,_ in accepted:
+                          f.add_done_callback(lambda _,i=i: finished.setdefault(i,time.monotonic()))
+                  finally:
+                      gate.set()
+                  latencies=[]; errors=0
+                  for i,f,start,_ in accepted:
+                      result=f.result(timeout=180)
+                      elapsed=finished.get(i,time.monotonic())-start
+                      latencies.append(elapsed)
+                      expected=[{'page':1,'text':synthetic(courses[i])['pages'][0]['text']}]
+                      if (result.get('status')!='REVIEW_READY' or result.get('course')!=courses[i] or result.get('request_id')!=f'load{i}' or (result.get('guide') or {}).get('excerpts')!=expected): errors+=1
+                  assert len(accepted)==capacity and len(rejected)==50-capacity
+                  assert all(o[3]=='QUEUE FULL' for o in rejected)
+                  assert peak<=2 and errors==0, f'LOAD ERRORS: {errors}'
+                  # An unauthorized cross-course request must not enter the queue.
+                  try: engine.submit(users[0],dispatcher.StudyRequest('cross',courses[1],'Writing'))
+                  except dispatcher.RequestRejected: pass
+                  else: raise AssertionError('CROSS COURSE ACCESS')
+                  # Queue slots must be reusable after all accepted requests complete.
+                  assert engine.submit(users[0],dispatcher.StudyRequest('recovery',courses[0],'Writing')).result(130)['status']=='REVIEW_READY'
+              ordered=sorted(latencies)
+              print(f'LOAD mode={"QWEN" if real else "MOCK"} users=50 capacity={capacity} accepted={len(accepted)} rejected={len(rejected)} completed={len(accepted)-errors} errors={errors} peak_workers={peak} p50_s={statistics.median(ordered):.3f} p95_s={ordered[(95*len(ordered)+99)//100-1]:.3f} max_s={ordered[-1]:.3f}',flush=True)
+
+
+          class Acceptance(unittest.TestCase):
+              def test_pdf_identity(self):
+                  self.assertEqual(sha256(PDF.read_bytes()).hexdigest(),EXPECTED_SHA)
+                  reader=PdfReader(PDF)
+                  self.assertEqual(len(reader.pages),29)
+                  self.assertFalse(reader.is_encrypted)
+                  self.assertEqual(rates(reader.pages[28].extract_text()),(0.0,0.0))
+                  print('A6.1 PDF IDENTITY AND PAGE 29 TRANSCRIPTION: PASS',flush=True)
+
+              def test_source_pending_blocks(self):
+                  reader=PdfReader(PDF)
+                  data={'course_id':'SLM183','pages':[page(i,p.extract_text() or '',False,'unknown') for i,p in enumerate(reader.pages,1)]}
+                  self.assertEqual(verifier.approved_pages(data,'SLM183'),{})
+                  def never(*args): raise AssertionError('MODEL CALLED ON UNAPPROVED SOURCE')
+                  self.assertEqual(solver.build_study_guide(data,'SLM183','الكتابة',retriever=never)['status'],'NO_APPROVED_SOURCE')
+                  self.assertFalse(whatsapp.LIVE_SEND_ENABLED)
+                  with self.assertRaises(RuntimeError): whatsapp.send_message({})
+                  print('A6.1 UNAPPROVED SOURCE AND LIVE SEND BLOCK: PASS',flush=True)
+
+              def test_actual_page_ocr(self):
+                  with pymupdf.open(PDF) as doc,TemporaryDirectory() as tmp:
+                      p=Path(tmp)/'page29.png'; doc[28].get_pixmap(dpi=150,alpha=False).save(p)
+                      q=Path(tmp)/'page29_tilted.jpg'
+                      with Image.open(p) as im: im.rotate(1.5,expand=True,fillcolor='white').convert('RGB').save(q,quality=70)
+                      for name,path in [('PDF_RENDER',p),('SIMULATED_TILT_JPEG',q)]:
+                          r=vision.transcribe(path,'ar'); self.assertTrue(r.needs_review); self.assertGreater(r.word_count,0)
+                          cer,wer=rates(r.text)
+                          print(f'A6.2 {name} CER={cer:.2%} WER={wer:.2%} word_confidence={r.mean_word_confidence} QUALITY={"PASS" if cer<=0.05 and wer<=0.10 else "REVIEW_REQUIRED"}',flush=True)
+                  print('A6.2 REAL CAMERA PHOTOS: NOT TESTED',flush=True)
+
+              def test_default_capacity(self): run_load(16)
+              def test_expanded_capacity_mock(self): run_load(50)
+
+
+          def main():
+              ap=argparse.ArgumentParser(); ap.add_argument('--real-model',action='store_true'); args=ap.parse_args()
+              if args.real_model:
+                  run_load(50,True)
+                  print('A6.3 REAL QWEN SYNTHETIC LOAD: PASS',flush=True)
+              else:
+                  result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Acceptance))
+                  if not result.wasSuccessful(): return 1
+              print('SCIENTIFIC REVIEW: PENDING; PRODUCTION: NOT APPROVED',flush=True)
+              return 0
+
+          if __name__=='__main__': raise SystemExit(main())
+          PYCODE
+          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_a6_acceptance.py"
+      - name: Start local Qwen engine
+        run: |
+          set -euo pipefail
+          docker run -d --name nour-a6-ollama -e OLLAMA_NO_CLOUD=1 -p 127.0.0.1:11434:11434 ollama/ollama:latest
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Download existing model and record version
+        run: |
+          set -euo pipefail
+          docker exec nour-a6-ollama ollama pull qwen2.5:1.5b
+          docker exec nour-a6-ollama ollama list
+          docker image inspect ollama/ollama:latest --format '{{json .RepoDigests}}'
+      - name: Existing real model regression tests
+        run: |
+          set -euo pipefail
+          python retrieval.py --local-smoke-test
+          python test_system.py --real-model
+      - name: A6.3 and A6.4 - Real Qwen load with 50 synthetic users
+        run: PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_a6_acceptance.py" --real-model
+      - name: Cleanup local engine
+        if: always()
+        run: |
+          if docker container inspect nour-a6-ollama >/dev/null 2>&1; then
+            docker rm -f nour-a6-ollama
+          fi
+      - name: Acceptance status (not production approval)
+        if: always()
+        run: |
+          echo 'SCIENTIFIC REVIEW: PENDING'
+          echo 'REAL CAMERA PHOTOS: NOT TESTED'
+          echo 'PRODUCTION: NOT APPROVED'
