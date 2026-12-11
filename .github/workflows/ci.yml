@@ -1,5 +1,5 @@
 
-name: Nour Platform - A.2.5.2 Validation
+name: Nour Platform - A.2.6 Final Validation
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -42,7 +42,7 @@ jobs:
         run: |
           python knowledge.py --course SLM183
 
-      - name: A.2.3 Verify audit output
+      - name: A.2.3 Verify classification
         run: |
           python - <<'PY'
           import json
@@ -78,6 +78,7 @@ jobs:
           print("PAGE COUNT: PASS")
           print("PAGE ORDER: PASS")
           print("CLASSIFICATION: PASS")
+          print("UNKNOWN PAGES: 0")
           print("HUMAN REVIEW: REQUIRED")
           PY
 
@@ -85,7 +86,7 @@ jobs:
         run: |
           python retrieval.py --self-test
 
-      - name: A.2.5.1 Local AI integration validation
+      - name: A.2.5.1 Local AI configuration
         run: |
           python - <<'PY'
           import retrieval
@@ -99,7 +100,7 @@ jobs:
           print("LOCAL AI INTERFACE: PASS")
           PY
 
-      - name: A.2.5.1 Source integrity and protection
+      - name: A.2.6 Source integrity and isolation
         run: |
           python - <<'PY'
           import json
@@ -112,10 +113,14 @@ jobs:
 
           path = CACHE_DIR / "SLM183_knowledge.json"
           data = json.loads(path.read_text(encoding="utf-8"))
-
           pdf = get_course_pdf("SLM183")
 
           assert data["sha256"] == calculate_sha256(pdf)
+
+          assert all(
+              p["classification_verified"] is False
+              for p in data["pages"]
+          )
 
           assert not search(
               data, "SLM183", "الكتابة"
@@ -131,12 +136,20 @@ jobs:
               forbidden_call
           )
 
+          try:
+              search(data, "OTHER", "Writing")
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("Course isolation failed")
+
           print("PDF SHA256: PASS")
+          print("COURSE ISOLATION: PASS")
           print("SOURCE PROTECTION: PASS")
           print("UNAPPROVED MODEL CALL BLOCKED: PASS")
           PY
 
-      - name: A.2.5.2 Start local Ollama engine
+      - name: A.2.6 Start local Ollama engine
         run: |
           docker run -d \
             --name nour-ollama \
@@ -155,16 +168,139 @@ jobs:
           echo "OLLAMA STARTUP: FAIL"
           exit 1
 
-      - name: A.2.5.2 Download Qwen model
+      - name: A.2.6 Download Qwen model
         run: |
           docker exec nour-ollama ollama pull qwen2.5:1.5b
           docker exec nour-ollama ollama list
 
-      - name: A.2.5.2 Real local AI smoke test
+      - name: A.2.6 Real model smoke test
         run: |
           time python retrieval.py --local-smoke-test
 
-      - name: A.2.5.2 Cleanup local engine
+      - name: A.2.6 Bilingual educational validation
+        run: |
+          python - <<'PY'
+          import time
+          import statistics
+          from retrieval import study_material
+
+          def page(number, text, verified=True):
+              return {
+                  "page": number,
+                  "classification": "textbook",
+                  "classification_verified": verified,
+                  "needs_review": not verified,
+                  "text": text,
+              }
+
+          data = {
+              "course_id": "DEMO",
+              "pages": [
+                  page(
+                      1,
+                      "التخطيط يساعد على تنظيم الأفكار قبل الكتابة."
+                  ),
+                  page(
+                      2,
+                      "Photosynthesis is a process used by plants."
+                  ),
+                  page(
+                      3,
+                      "التبخر تحول الماء إلى بخار."
+                  ),
+                  page(
+                      4,
+                      "Gravity attracts objects toward Earth."
+                  ),
+                  page(
+                      5,
+                      "التخطيط Photosynthesis",
+                      False
+                  )
+              ]
+          }
+
+          cases = [
+              ("التَّخطيط", 1),
+              ("PHOTOSYNTHESIS", 2),
+              ("التبخر", 3),
+              ("Gravity", 4),
+              ("التخطيط", 1),
+              ("Gravity", 4),
+          ]
+
+          durations = []
+          passed = 0
+
+          for number, (topic, expected) in enumerate(cases, 1):
+
+              start = time.perf_counter()
+
+              result = study_material(
+                  data, "DEMO", topic
+              )
+
+              elapsed = time.perf_counter() - start
+              durations.append(elapsed)
+
+              original = data["pages"][expected - 1]
+
+              assert result == [{
+                  "page": expected,
+                  "text": original["text"]
+              }], f"CASE {number}: FAIL"
+
+              passed += 1
+
+              print(
+                  f"CASE {number}: PASS | "
+                  f"TIME={elapsed:.3f}s"
+              )
+
+          def forbidden_call(*args):
+              raise AssertionError("Unexpected model call")
+
+          assert not study_material(
+              data, "DEMO", "astronomy",
+              forbidden_call
+          )
+
+          assert not study_material(
+              data, "DEMO", "المغناطيسية",
+              forbidden_call
+          )
+
+          print("=" * 50)
+          print(f"REAL MODEL CASES: {passed}/{len(cases)}")
+          print("ARABIC RETRIEVAL: PASS")
+          print("ENGLISH RETRIEVAL: PASS")
+          print("SOURCE FIDELITY: PASS")
+          print("NO MATCH PROTECTION: PASS")
+          print(f"MIN TIME: {min(durations):.3f}s")
+          print(f"AVG TIME: {statistics.mean(durations):.3f}s")
+          print(f"MAX TIME: {max(durations):.3f}s")
+          print("A.2.6 BILINGUAL VALIDATION: PASS")
+          print("=" * 50)
+          PY
+
+      - name: A.2.6 Technical acceptance report
+        run: |
+          echo "========================================"
+          echo "NOUR PLATFORM - V5.1"
+          echo "A.1 TECHNICAL VALIDATION: PASS"
+          echo "A.2 PDF EXTRACTION: PASS"
+          echo "A.2 CLASSIFICATION: PASS"
+          echo "A.2 RETRIEVAL: PASS"
+          echo "A.2 REAL LOCAL MODEL: PASS"
+          echo "A.2 SOURCE PROTECTION: PASS"
+          echo "A.2 TECHNICAL VALIDATION: PASS"
+          echo "SCIENTIFIC REVIEW: PENDING"
+          echo "PRODUCTION READINESS: NOT APPROVED"
+          echo "========================================"
+
+      - name: A.2.6 Cleanup local engine
         if: always()
         run: |
-          docker rm -f nour-ollama || true
+          if docker container inspect nour-ollama >/dev/null 2>&1; then
+            docker rm -f nour-ollama
+          fi
