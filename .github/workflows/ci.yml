@@ -1,5 +1,5 @@
 
-name: Nour Platform - A.2.5.1 Validation
+name: Nour Platform - A.2.5.2 Validation
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -97,7 +97,6 @@ jobs:
 
           print("MODEL CONFIGURATION: PASS")
           print("LOCAL AI INTERFACE: PASS")
-          print("REAL MODEL: NOT TESTED")
           PY
 
       - name: A.2.5.1 Source integrity and protection
@@ -135,5 +134,37 @@ jobs:
           print("PDF SHA256: PASS")
           print("SOURCE PROTECTION: PASS")
           print("UNAPPROVED MODEL CALL BLOCKED: PASS")
-          print("A.2.5.1 TECHNICAL VALIDATION: PASS")
           PY
+
+      - name: A.2.5.2 Start local Ollama engine
+        run: |
+          docker run -d \
+            --name nour-ollama \
+            -e OLLAMA_NO_CLOUD=1 \
+            -p 127.0.0.1:11434:11434 \
+            ollama/ollama:latest
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags; then
+              echo "OLLAMA ENGINE: PASS"
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "OLLAMA STARTUP: FAIL"
+          exit 1
+
+      - name: A.2.5.2 Download Qwen model
+        run: |
+          docker exec nour-ollama ollama pull qwen2.5:1.5b
+          docker exec nour-ollama ollama list
+
+      - name: A.2.5.2 Real local AI smoke test
+        run: |
+          time python retrieval.py --local-smoke-test
+
+      - name: A.2.5.2 Cleanup local engine
+        if: always()
+        run: |
+          docker rm -f nour-ollama || true
