@@ -1,4 +1,4 @@
-name: Nour - A6.2 Hybrid OCR V3.0 Candidate
+name: Nour - A6.2 Hybrid OCR V3.1 Candidate
 on:
   workflow_dispatch:
     inputs:
@@ -44,8 +44,8 @@ jobs:
       - name: Prepare isolated candidate engine and benchmark
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/nour_ocr_v3"
-          cat > "$RUNNER_TEMP/nour_ocr_v3/vision_hybrid.py" <<'NOUR_HYBRID_PY'
+          mkdir -p "$RUNNER_TEMP/nour_ocr_v31"
+          cat > "$RUNNER_TEMP/nour_ocr_v31/vision_hybrid.py" <<'NOUR_HYBRID_PY'
           """Experimental offline OCR for authorized study. No solving, networking or messaging.
           Keep vision.py intact until independent acceptance. All output needs human review.
           """
@@ -68,7 +68,7 @@ jobs:
           from PIL import Image, ImageOps
           import vision
           
-          VERSION = '3.0-candidate'
+          VERSION = '3.1-candidate'
           
           @dataclass(frozen=True)
           class Candidate:
@@ -350,6 +350,16 @@ jobs:
                           opts.append(read(lg,13,1.5))
                           if lg=='ar': opts.extend([read(lg,7,1.5),read(lg,13,2)])
                   best=choose_line(opts,language)
+                  # Rescue weak Arabic lines with tight crops and a bounded higher resolution.
+                  # No reference text, word substitution or punctuation rewriting is used.
+                  if lang=='ar' and (best is None or best.confidence<90):
+                      tight=image[max(0,top-2):bottom+2,max(0,left-2):right+2]
+                      for factor in (2.5,3.0):
+                          if max(tight.shape)*factor>3600: continue
+                          z=cv2.resize(tight,None,fx=factor,fy=factor,interpolation=cv2.INTER_CUBIC)
+                          z=cv2.copyMakeBorder(z,15,15,15,15,cv2.BORDER_CONSTANT,value=255)
+                          opts.append(tess(z,'ar',13,f'row{i}_rescue_{factor}',directory))
+                      best=choose_line(opts,language)
                   if best is None: flags.append('MISSING_LINE'); continue
                   rows.append(best)
                   if len({digits(c.text) for c in opts if c.text and c.confidence>=55})>1: flags.append('LINE_DIGIT_DISAGREEMENT')
@@ -358,12 +368,25 @@ jobs:
               return Candidate('tesseract:regional','\n'.join(c.text for c in rows),sum(c.confidence for c in rows)/len(rows)),tuple(sorted(set(flags))),len(regions)
           
           
+          def coverage_choice(result, regional, n, region_flags, candidates):
+              # Only use the geometric prior when all independently detected bands were read.
+              # Do not add or synthesize text; all candidates remain available to the reviewer.
+              if n<2 or len(regional.text.splitlines())!=n or 'MISSING_LINE' in region_flags:
+                  return None,False
+              length=len(normalized(regional.text))
+              if length==0 or regional.confidence<65: return None,False
+              chosen_len=len(normalized(result.text)); chosen_lines=len(result.text.splitlines())
+              if chosen_len<.90*length and (chosen_lines<n or chosen_len<.75*length):
+                  return regional,True
+              return None,False
+          
+          
           def transcribe(path, language='mixed', paddle=None, force_paddle=False):
               if language not in vision.LANGUAGES: raise ValueError('UNSUPPORTED LANGUAGE')
               gray,corrected=preprocess(path)
               if int(gray.max())-int(gray.min())<5: return choose([])
               flags=[]
-              with tempfile.TemporaryDirectory(prefix='nour-hybrid-v3-') as tmp:
+              with tempfile.TemporaryDirectory(prefix='nour-hybrid-v31-') as tmp:
                   primary=tess(corrected,language,6,'page6',tmp); candidates=[primary]
                   regional,region_flags,n=read_lines(corrected,language,tmp); flags.extend(region_flags)
                   if regional: candidates.append(regional)
@@ -398,10 +421,14 @@ jobs:
                       # Within-engine confidence is more comparable; Paddle remains a second opinion.
                       best=max(full,key=dense_rank)
                       result=replace(result,text=best.text,engine=best.engine,mean_word_confidence=best.confidence,word_count=len(best.text.split()),agreement=max((similarity(best.text,c.text) for c in candidates if c.engine.split(':')[0]!=best.engine.split(':')[0]),default=None))
-              # Guard against a high-confidence but incomplete reading.
-              if regional and len(regional.text.splitlines())==n and len(primary.text.splitlines())<n and len(normalized(result.text))<.90*len(normalized(regional.text)):
-                  result=replace(result,text=regional.text,engine=regional.engine,mean_word_confidence=regional.confidence,word_count=len(regional.text.split()),agreement=max((similarity(regional.text,c.text) for c in candidates if c.engine.startswith('paddle:')),default=None))
-                  flags.append('COVERAGE_GUARD')
+              # A plausible complete regional reading is evidence of omitted lines. A short
+              # majority must not outvote it merely because both engines missed the same ink.
+              if regional and result.text:
+                  best,guard=coverage_choice(result,regional,n,region_flags,candidates)
+                  if guard:
+                      result=replace(result,text=best.text,engine=best.engine,mean_word_confidence=best.confidence,word_count=len(best.text.split()),agreement=max((similarity(best.text,c.text) for c in candidates if c.engine.split(':')[0]!=best.engine.split(':')[0]),default=None))
+                      flags.append('COVERAGE_GUARD')
+                      if result.agreement is not None and result.agreement<.99: flags.append('ENGINE_DISAGREEMENT')
               if failure: flags.extend(('PADDLE_FALLBACK',failure))
               return replace(result,flags=tuple(dict.fromkeys(result.flags+tuple(flags))),needs_review=True)
           
@@ -414,7 +441,7 @@ jobs:
           
           if __name__=='__main__': main()
           NOUR_HYBRID_PY
-          cat > "$RUNNER_TEMP/nour_ocr_v3/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
+          cat > "$RUNNER_TEMP/nour_ocr_v31/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
           """Offline OCR benchmark for authorized study. No student data, answering or messaging."""
           import argparse, hashlib, json, re, statistics, time, unittest, os, signal
           import numpy as np
@@ -566,7 +593,7 @@ jobs:
               return {'n':len(rows),'cer':sum(x['char_errors'] for x in rows)/sum(x['chars'] for x in rows),'wer':sum(x['word_errors'] for x in rows)/sum(x['words'] for x in rows),'exact':sum(x['exact'] for x in rows),'digits_exact':sum(x['digits_exact'] for x in rows)}
           
           # Failed fixtures from the actual V2.1 run (one-based rows mapped to fixture indices).
-          FAILED={'ar_clear':(5,7,8,17,18),'mixed_clear':(1,7,11,17)}
+          FAILED={'ar_clear':(18,8,5,7,17),'mixed_clear':(1,7,11,17)}
           CONTROLS=(('en_clear',0),('tilted',2),('jpeg',2))
           
           def summarize(rows):
@@ -601,8 +628,13 @@ jobs:
                           t=time.monotonic(); new=h.transcribe(path,lang,paddle=backend,force_paddle=force); new_s=time.monotonic()-t
                           if not new.needs_review: raise AssertionError('REVIEW BYPASS')
                           row={'category':cat,'id':path.name,'baseline':measure(ref,old.text),'candidate':measure(ref,new.text),'baseline_s':old_s,'candidate_s':new_s,'engine':new.engine,'flags':new.flags,'agreement':new.agreement,'force_paddle':force,'paddle_nonempty':any(c.engine.startswith('paddle:') and c.text.strip() for c in new.candidates)}
+                          row['readings']=[{'engine':c.engine,'confidence':round(c.confidence,2),'lines':len(c.text.splitlines()),'length':len(h.normalized(c.text)),'metrics':measure(ref,c.text)} for c in new.candidates]
                           rows.append(row);seen.add((cat,path.name));report('RUNNING')
                           print(f'{cat} {path.name} {len(rows)}/{expected} old_CER={row["baseline"]["char_errors"]/row["baseline"]["chars"]:.2%} new_CER={row["candidate"]["char_errors"]/row["candidate"]["chars"]:.2%} digits={row["candidate"]["digits_exact"]} engine={new.engine} seconds={new_s:.2f}',flush=True)
+                      # Evaluate the two V3.1 failures first, using the same fixtures.
+                      for i in (18,8):
+                          if i<count:
+                              path,lang,ref=fixture(tmp,'ar_clear',i);evaluate('ar_clear',path,lang,ref,True)
                       if pdf:
                           p=Path(pdf)
                           if hashlib.sha256(p.read_bytes()).hexdigest()!=PDF_SHA: raise ValueError('COURSE PDF CHANGED: REVIEW REFERENCE')
@@ -663,17 +695,46 @@ jobs:
               def test_failure_indices(self):
                   self.assertEqual(sum(len(x) for x in FAILED.values()),9)
           
+          class V31Checks(unittest.TestCase):
+              def test_coverage_guard_short_consensus(self):
+                  short=h.Candidate('paddle:ar','رقم 123',99)
+                  complete=h.Candidate('tesseract:regional','جملة تعليمية مستقلة وواضحة\nرقم 123',91)
+                  result=h.choose([short,h.Candidate('tesseract:page6',short.text,99),complete])
+                  self.assertEqual(result.text,short.text)
+                  chosen,guard=h.coverage_choice(result,complete,2,(),[short,complete])
+                  self.assertTrue(guard);self.assertEqual(chosen.text,complete.text)
+              def test_coverage_guard_requires_all_bands(self):
+                  short=h.Candidate('paddle:ar','رقم 123',99)
+                  complete=h.Candidate('tesseract:regional','جملة تعليمية مستقلة وواضحة\nرقم 123',91)
+                  result=h.choose([short])
+                  for n,flags in [(3,()),(2,('MISSING_LINE',))]:
+                      self.assertEqual(h.coverage_choice(result,complete,n,flags,[short,complete]),(None,False))
+              def test_coverage_guard_keeps_complete_paddle(self):
+                  a=h.Candidate('paddle:ar','جملة تعليمية واضحة\nرقم 123',99)
+                  b=h.Candidate('tesseract:regional','جملة تعليمية مفيدة\nرقم 123',91)
+                  self.assertEqual(h.coverage_choice(h.choose([a]),b,2,(),[a,b]),(None,False))
+              def test_coverage_guard_low_confidence(self):
+                  a=h.Candidate('paddle:ar','رقم 123',99)
+                  b=h.Candidate('tesseract:regional','جملة تعليمية واضحة\nرقم 123',40)
+                  self.assertEqual(h.coverage_choice(h.choose([a]),b,2,(),[a,b]),(None,False))
+              def test_guard_never_rewrites_digits(self):
+                  a=h.Candidate('paddle:ar','رقم 123',99)
+                  b=h.Candidate('tesseract:regional','جملة تعليمية واضحة\nرقم 128',91)
+                  chosen,guard=h.coverage_choice(h.choose([a]),b,2,(),[a,b])
+                  self.assertTrue(guard);self.assertEqual(chosen.text,b.text)
+                  self.assertIn('DIGIT_DISAGREEMENT',h.choose([a,b]).flags)
+          
           if __name__=='__main__':
               ap=argparse.ArgumentParser();ap.add_argument('--count',type=int,default=20);ap.add_argument('--paddle',action='store_true');ap.add_argument('--pdf');ap.add_argument('--output',default='ocr_report.json');ap.add_argument('--checks-only',action='store_true');ap.add_argument('--preflight-only',action='store_true');ap.add_argument('--full-after-failed',action='store_true');a=ap.parse_args()
               if not 1<=a.count<=20:ap.error('count must be 1..20')
-              suite=unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V3Checks)])
+              suite=unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V3Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V31Checks)])
               if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():raise SystemExit(1)
               if not a.checks_only:raise SystemExit(benchmark(a.count,a.paddle,a.pdf,a.output,a.preflight_only,a.full_after_failed))
           NOUR_ACCEPTANCE_PY
-          python -m py_compile "$RUNNER_TEMP/nour_ocr_v3/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v3/ocr_v2_acceptance.py"
+          python -m py_compile "$RUNNER_TEMP/nour_ocr_v31/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v31/ocr_v2_acceptance.py"
       - name: Existing central regression tests
         run: python test_system.py
-      - name: A6.2 V3.0 targeted failure-first gate and adaptive benchmark
+      - name: A6.2 V3.1 targeted failure-first gate and adaptive benchmark
         timeout-minutes: 50
         env:
           FULL_AFTER_FAILED: ${{ inputs.full_after_failed }}
@@ -681,7 +742,7 @@ jobs:
           ulimit -c 0
           args=()
           if [[ "$FULL_AFTER_FAILED" == "true" ]]; then args+=(--full-after-failed); fi
-          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v3/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json" "${args[@]}"
+          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v31/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json" "${args[@]}"
       - name: Report metrics even if targets are missed
         if: always()
         run: |
@@ -690,7 +751,7 @@ jobs:
           from pathlib import Path
           p=Path(os.environ['RUNNER_TEMP'])/'ocr_report.json'
           with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a',encoding='utf-8') as f:
-              f.write('## A6.2 V3.0 candidate benchmark\n')
+              f.write('## A6.2 V3.1 candidate benchmark\n')
               if not p.exists(): f.write('No checkpoint: see failed step.\n')
               else:
                   report=json.loads(p.read_text()); rows=report['cases']
@@ -713,7 +774,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nour-ocr-v3-report
+          name: nour-ocr-v31-report
           path: ${{ runner.temp }}/ocr_report.json
           if-no-files-found: warn
           retention-days: 7
