@@ -1,4 +1,4 @@
-name: Nour - A6.2 Hybrid OCR V3.1 Candidate
+name: Nour - A6.2 Hybrid OCR V3.2 Candidate
 on:
   workflow_dispatch:
     inputs:
@@ -44,8 +44,8 @@ jobs:
       - name: Prepare isolated candidate engine and benchmark
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/nour_ocr_v31"
-          cat > "$RUNNER_TEMP/nour_ocr_v31/vision_hybrid.py" <<'NOUR_HYBRID_PY'
+          mkdir -p "$RUNNER_TEMP/nour_ocr_v32"
+          cat > "$RUNNER_TEMP/nour_ocr_v32/vision_hybrid.py" <<'NOUR_HYBRID_PY'
           """Experimental offline OCR for authorized study. No solving, networking or messaging.
           Keep vision.py intact until independent acceptance. All output needs human review.
           """
@@ -68,7 +68,7 @@ jobs:
           from PIL import Image, ImageOps
           import vision
           
-          VERSION = '3.1-candidate'
+          VERSION = '3.2-candidate'
           
           @dataclass(frozen=True)
           class Candidate:
@@ -381,12 +381,44 @@ jobs:
               return None,False
           
           
+          def text_lines(text):
+              return tuple(normalized(line) for line in text.splitlines() if normalized(line))
+          
+          
+          def layout_choice(result, regional, n, region_flags, language):
+              """Conservative geometry prior for simple horizontal Arabic-containing text.
+          
+              Regional lines are read in top-to-bottom order from independent ink bands.
+              A fragmented or permuted candidate is not preferred on confidence alone.
+              This is a selection heuristic, not a guarantee of semantic correctness.
+              """
+              if language not in ('ar', 'mixed') or not result.engine.startswith('paddle:'):
+                  return None, None
+              if not 2 <= n <= 8 or region_flags or regional.confidence < 85:
+                  return None, None
+              rows, other = text_lines(regional.text), text_lines(result.text)
+              if len(rows) != n or not other or not scripts(regional.text)[0]:
+                  return None, None
+              size = len(normalized(regional.text))
+              ratio = len(normalized(result.text)) / max(1, size)
+              if not .90 <= ratio <= 1.10 or digits(regional.text) != digits(result.text):
+                  return None, None
+              agreement = similarity(regional.text, result.text)
+              # A split line alone is not an error: require substantial text disagreement.
+              if len(other) >= n + 2 and len(other) >= 1.5*n and agreement < .85:
+                  return regional, 'LAYOUT_FRAGMENTATION_GUARD'
+              # Exact unique line permutation: preserve independently observed band order.
+              if len(other) == n and len(set(rows)) == n and set(rows) == set(other) and rows != other:
+                  return regional, 'LAYOUT_ORDER_GUARD'
+              return None, None
+          
+          
           def transcribe(path, language='mixed', paddle=None, force_paddle=False):
               if language not in vision.LANGUAGES: raise ValueError('UNSUPPORTED LANGUAGE')
               gray,corrected=preprocess(path)
               if int(gray.max())-int(gray.min())<5: return choose([])
               flags=[]
-              with tempfile.TemporaryDirectory(prefix='nour-hybrid-v31-') as tmp:
+              with tempfile.TemporaryDirectory(prefix='nour-hybrid-v32-') as tmp:
                   primary=tess(corrected,language,6,'page6',tmp); candidates=[primary]
                   regional,region_flags,n=read_lines(corrected,language,tmp); flags.extend(region_flags)
                   if regional: candidates.append(regional)
@@ -429,6 +461,12 @@ jobs:
                       result=replace(result,text=best.text,engine=best.engine,mean_word_confidence=best.confidence,word_count=len(best.text.split()),agreement=max((similarity(best.text,c.text) for c in candidates if c.engine.split(':')[0]!=best.engine.split(':')[0]),default=None))
                       flags.append('COVERAGE_GUARD')
                       if result.agreement is not None and result.agreement<.99: flags.append('ENGINE_DISAGREEMENT')
+              if regional and result.text:
+                  best, reason = layout_choice(result,regional,n,region_flags,language)
+                  if reason:
+                      result=replace(result,text=best.text,engine=best.engine,mean_word_confidence=round(best.confidence,2),word_count=len(best.text.split()),agreement=max((similarity(best.text,c.text) for c in candidates if c.engine.split(':')[0]!=best.engine.split(':')[0]),default=None))
+                      flags.append(reason)
+                      if result.agreement is not None and result.agreement<.99: flags.append('ENGINE_DISAGREEMENT')
               if failure: flags.extend(('PADDLE_FALLBACK',failure))
               return replace(result,flags=tuple(dict.fromkeys(result.flags+tuple(flags))),needs_review=True)
           
@@ -441,7 +479,7 @@ jobs:
           
           if __name__=='__main__': main()
           NOUR_HYBRID_PY
-          cat > "$RUNNER_TEMP/nour_ocr_v31/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
+          cat > "$RUNNER_TEMP/nour_ocr_v32/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
           """Offline OCR benchmark for authorized study. No student data, answering or messaging."""
           import argparse, hashlib, json, re, statistics, time, unittest, os, signal
           import numpy as np
@@ -629,9 +667,11 @@ jobs:
                           if not new.needs_review: raise AssertionError('REVIEW BYPASS')
                           row={'category':cat,'id':path.name,'baseline':measure(ref,old.text),'candidate':measure(ref,new.text),'baseline_s':old_s,'candidate_s':new_s,'engine':new.engine,'flags':new.flags,'agreement':new.agreement,'force_paddle':force,'paddle_nonempty':any(c.engine.startswith('paddle:') and c.text.strip() for c in new.candidates)}
                           row['readings']=[{'engine':c.engine,'confidence':round(c.confidence,2),'lines':len(c.text.splitlines()),'length':len(h.normalized(c.text)),'metrics':measure(ref,c.text)} for c in new.candidates]
+                          row['layout_guards']=[flag for flag in new.flags if flag.startswith('LAYOUT_')]
+                          row['reading_pairs']=[{'a':a.engine,'b':b.engine,'agreement':round(h.similarity(a.text,b.text),4),'digits_agree':h.digits(a.text)==h.digits(b.text)} for i,a in enumerate(new.candidates) for b in new.candidates[i+1:]]
                           rows.append(row);seen.add((cat,path.name));report('RUNNING')
                           print(f'{cat} {path.name} {len(rows)}/{expected} old_CER={row["baseline"]["char_errors"]/row["baseline"]["chars"]:.2%} new_CER={row["candidate"]["char_errors"]/row["candidate"]["chars"]:.2%} digits={row["candidate"]["digits_exact"]} engine={new.engine} seconds={new_s:.2f}',flush=True)
-                      # Evaluate the two V3.1 failures first, using the same fixtures.
+                      # Evaluate the two V3.0 failures first, using the same fixtures.
                       for i in (18,8):
                           if i<count:
                               path,lang,ref=fixture(tmp,'ar_clear',i);evaluate('ar_clear',path,lang,ref,True)
@@ -724,17 +764,80 @@ jobs:
                   self.assertTrue(guard);self.assertEqual(chosen.text,b.text)
                   self.assertIn('DIGIT_DISAGREEMENT',h.choose([a,b]).flags)
           
+          class V32Checks(unittest.TestCase):
+              def setUp(self):
+                  # Independent synthetic lines, not the benchmark's reference or filename.
+                  self.reg=h.Candidate('tesseract:regional','مراجعة الدرس مفيدة وواضحة\nرقم الصفحة: 42',92.43)
+                  self.bad=h.Candidate('paddle:ar','وواضحة\nمفيدة\nالدرس\nمراجعة\nالصفحة: 42\nرقم',93.66)
+              def decision(self, candidate=None, regional=None, n=2, flags=(), lang='ar'):
+                  return h.layout_choice(h.choose([candidate or self.bad]),regional or self.reg,n,flags,lang)
+              def test_same_length_fragmentation(self):
+                  self.assertEqual(len(h.normalized(self.bad.text)),len(h.normalized(self.reg.text)))
+                  self.assertEqual(self.decision(),(self.reg,'LAYOUT_FRAGMENTATION_GUARD'))
+              def test_permuted_lines(self):
+                  reg=h.Candidate('tesseract:regional','مراجعة الدرس اليوم\nتنظيم الوقت مفيد',95)
+                  bad=h.Candidate('paddle:ar','تنظيم الوقت مفيد\nمراجعة الدرس اليوم',99)
+                  self.assertEqual(self.decision(bad,reg),(reg,'LAYOUT_ORDER_GUARD'))
+              def test_benign_split(self):
+                  c=h.Candidate('paddle:ar','مراجعة\nالدرس\nمفيدة\nوواضحة\nرقم الصفحة: 42',99)
+                  self.assertEqual(self.decision(c),(None,None))
+              def test_no_override_low_confidence_or_missing_band(self):
+                  from dataclasses import replace
+                  for reg,n,flags in [(replace(self.reg,confidence=70),2,()),(self.reg,3,()),(self.reg,2,('LOW_LINE_CONFIDENCE',)),(self.reg,2,('MISSING_LINE',))]:
+                      self.assertEqual(self.decision(regional=reg,n=n,flags=flags),(None,None))
+              def test_no_override_digits_disagree(self):
+                  from dataclasses import replace
+                  self.assertEqual(self.decision(replace(self.bad,text=self.bad.text.replace('42','43'))),(None,None))
+              def test_no_override_dense_or_english(self):
+                  self.assertEqual(self.decision(n=12),(None,None))
+                  self.assertEqual(self.decision(lang='en'),(None,None))
+              def test_no_override_more_complete_reading(self):
+                  from dataclasses import replace
+                  self.assertEqual(self.decision(replace(self.bad,text=self.bad.text+'\nنص إضافي مهم جدا')),(None,None))
+              def test_no_override_tesseract_or_ordinary_paddle(self):
+                  from dataclasses import replace
+                  self.assertEqual(self.decision(replace(self.bad,engine='tesseract:page6')),(None,None))
+                  self.assertEqual(self.decision(replace(self.reg,engine='paddle:ar')),(None,None))
+              def test_integration_prefers_regional_and_preserves_review(self):
+                  from unittest.mock import patch
+                  with TemporaryDirectory() as tmp:
+                      path,lang,ref=fixture(tmp,'ar_clear',0)
+                      short=h.Candidate('tesseract:page6','رقم الصفحة: 42',94)
+                      with patch.object(h,'tess',return_value=short),patch.object(h,'read_lines',return_value=(self.reg,(),2)),patch.object(h,'choose',side_effect=[h.choose([short,self.reg]),h.choose([self.bad])]):
+                          result=h.transcribe(path,lang,paddle=lambda *a:self.bad,force_paddle=True)
+                      self.assertEqual(result.text,self.reg.text)
+                      self.assertIn('LAYOUT_FRAGMENTATION_GUARD',result.flags)
+                      self.assertTrue(result.needs_review)
+                      self.assertIn(self.bad,result.candidates)
+          
+              def test_real_tesseract_with_fragmented_paddle_fixture(self):
+                  # Simulate the report's six-line equal-length competitor. Actual Paddle text
+                  # was not recorded. This is a regression fixture, never part of selection.
+                  with TemporaryDirectory() as tmp:
+                      path,lang,ref=fixture(tmp,'ar_clear',18)
+                      initial=h.transcribe(path,lang)
+                      regional=next(c for c in initial.candidates if c.engine=='tesseract:regional')
+                      words=regional.text.split()
+                      self.assertEqual(len(words),7)
+                      bad=h.Candidate('paddle:ar','\n'.join([words[0],words[2],words[4],words[3],words[5],words[1]+' '+words[6]]),93.66)
+                      result=h.transcribe(path,lang,paddle=lambda *args:bad,force_paddle=True)
+                      self.assertTrue(measure(ref,result.text)['exact'])
+                      self.assertTrue(result.needs_review)
+                      self.assertIn(bad,result.candidates)
+                      # Depending on platform, the old ranker may already select the correct
+                      # text; the independent selector unit tests force the failure branch.
+          
           if __name__=='__main__':
               ap=argparse.ArgumentParser();ap.add_argument('--count',type=int,default=20);ap.add_argument('--paddle',action='store_true');ap.add_argument('--pdf');ap.add_argument('--output',default='ocr_report.json');ap.add_argument('--checks-only',action='store_true');ap.add_argument('--preflight-only',action='store_true');ap.add_argument('--full-after-failed',action='store_true');a=ap.parse_args()
               if not 1<=a.count<=20:ap.error('count must be 1..20')
-              suite=unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V3Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V31Checks)])
+              suite=unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V3Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V31Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V32Checks)])
               if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():raise SystemExit(1)
               if not a.checks_only:raise SystemExit(benchmark(a.count,a.paddle,a.pdf,a.output,a.preflight_only,a.full_after_failed))
           NOUR_ACCEPTANCE_PY
-          python -m py_compile "$RUNNER_TEMP/nour_ocr_v31/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v31/ocr_v2_acceptance.py"
+          python -m py_compile "$RUNNER_TEMP/nour_ocr_v32/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v32/ocr_v2_acceptance.py"
       - name: Existing central regression tests
         run: python test_system.py
-      - name: A6.2 V3.1 targeted failure-first gate and adaptive benchmark
+      - name: A6.2 V3.2 targeted failure-first gate and adaptive benchmark
         timeout-minutes: 50
         env:
           FULL_AFTER_FAILED: ${{ inputs.full_after_failed }}
@@ -742,7 +845,7 @@ jobs:
           ulimit -c 0
           args=()
           if [[ "$FULL_AFTER_FAILED" == "true" ]]; then args+=(--full-after-failed); fi
-          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v31/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json" "${args[@]}"
+          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v32/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json" "${args[@]}"
       - name: Report metrics even if targets are missed
         if: always()
         run: |
@@ -751,7 +854,7 @@ jobs:
           from pathlib import Path
           p=Path(os.environ['RUNNER_TEMP'])/'ocr_report.json'
           with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a',encoding='utf-8') as f:
-              f.write('## A6.2 V3.1 candidate benchmark\n')
+              f.write('## A6.2 V3.2 candidate benchmark\n')
               if not p.exists(): f.write('No checkpoint: see failed step.\n')
               else:
                   report=json.loads(p.read_text()); rows=report['cases']
@@ -774,7 +877,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nour-ocr-v31-report
+          name: nour-ocr-v32-report
           path: ${{ runner.temp }}/ocr_report.json
           if-no-files-found: warn
           retention-days: 7
