@@ -1,6 +1,11 @@
-name: Nour - A6.2 Hybrid OCR V2.1 Candidate
+name: Nour - A6.2 Hybrid OCR V3.0 Candidate
 on:
   workflow_dispatch:
+    inputs:
+      full_after_failed:
+        description: "Run full diagnostic benchmark even if preflight misses targets"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -39,8 +44,8 @@ jobs:
       - name: Prepare isolated candidate engine and benchmark
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/nour_ocr_v21"
-          cat > "$RUNNER_TEMP/nour_ocr_v21/vision_hybrid.py" <<'NOUR_HYBRID_PY'
+          mkdir -p "$RUNNER_TEMP/nour_ocr_v3"
+          cat > "$RUNNER_TEMP/nour_ocr_v3/vision_hybrid.py" <<'NOUR_HYBRID_PY'
           """Experimental offline OCR for authorized study. No solving, networking or messaging.
           Keep vision.py intact until independent acceptance. All output needs human review.
           """
@@ -63,7 +68,7 @@ jobs:
           from PIL import Image, ImageOps
           import vision
           
-          VERSION = '2.1-candidate'
+          VERSION = '3.0-candidate'
           
           @dataclass(frozen=True)
           class Candidate:
@@ -171,35 +176,8 @@ jobs:
               proc=subprocess.run(['tesseract',str(path),'stdout','-l',vision.LANGUAGES[language],
                                    '--psm',str(psm),'tsv'],capture_output=True,text=True,encoding='utf-8',timeout=45)
               if proc.returncode or len(proc.stdout)>2_000_000: raise RuntimeError('TESSERACT FAILED')
-              r=vision.parse_tsv(proc.stdout)
-              return Candidate('tesseract:'+label,r.text,r.mean_word_confidence or 0)
-          
-          
-          def line_candidate(image, language, directory):
-              # Single-column fallback: detect horizontal text bands, crop whitespace, OCR each band.
-              # This is not a table or multi-column reading-order engine.
-              _,mask=cv2.threshold(image,0,255,cv2.THRESH_BINARY_INV+cv2.THRESH_OTSU)
-              active=(np.count_nonzero(mask,axis=1)>=3).astype(np.uint8)
-              active=cv2.morphologyEx(active[:,None],cv2.MORPH_CLOSE,np.ones((7,1),np.uint8)).ravel()
-              edges=np.flatnonzero(np.diff(np.r_[0,active,0].astype(np.int16)))
-              bands=[]
-              for top,bottom in zip(edges[::2],edges[1::2]):
-                  ys,xs=np.nonzero(mask[top:bottom])
-                  if len(xs)<35 or bottom-top<8 or xs.max()-xs.min()<35: continue
-                  if bottom-top>image.shape[0]*.45: return None
-                  bands.append((top,bottom,int(xs.min()),int(xs.max())+1))
-              if not 2<=len(bands)<=20: return None
-              rows=[]
-              for i,(top,bottom,left,right) in enumerate(bands):
-                  crop=image[max(0,top-3):min(image.shape[0],bottom+3),max(0,left-3):min(image.shape[1],right+3)]
-                  crop=cv2.copyMakeBorder(crop,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
-                  if bottom-top<32: crop=cv2.resize(crop,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
-                  row=tess(crop,language,7,f'line{i}',directory)
-                  if not row.text.strip(): row=tess(crop,language,13,f'rawline{i}',directory)
-                  rows.append(row)
-              rows=[r for r in rows if r.text.strip()]
-              if not rows: return None
-              return Candidate('tesseract:line7','\n'.join(r.text for r in rows),sum(r.confidence for r in rows)/len(rows))
+              text,score=parse_strict_tsv(proc.stdout)
+              return Candidate('tesseract:'+label,text,score)
           
           
           class PaddleBackend:
@@ -260,14 +238,18 @@ jobs:
           
           
           class IsolatedPaddle:
-              def __init__(self, target=paddle_worker, timeout=180, recycle=10):
+              def __init__(self, target=paddle_worker, timeout=90, recycle=30):
                   self.target=target; self.timeout=timeout; self.recycle=recycle
                   self.proc=None; self.pipe=None; self.used=0
               def close(self):
                   if self.pipe is not None:
+                      
+                      try:
+                          if self.proc is not None and self.proc.is_alive(): self.pipe.send(None)
+                      except (OSError,EOFError): pass
                       self.pipe.close(); self.pipe=None
                   if self.proc is not None:
-                      self.proc.join(.25)
+                      self.proc.join(2)
                       if self.proc.is_alive(): self.proc.terminate(); self.proc.join(2)
                       if self.proc.is_alive(): self.proc.kill(); self.proc.join(2)
                       self.proc.close(); self.proc=None
@@ -295,27 +277,133 @@ jobs:
                       # Recreate the worker on any failed request, even if it is still alive.
                       if __import__('sys').exc_info()[0] is not None: self.close()
           
-          def transcribe(path, language='mixed', paddle=None):
+          
+          def parse_strict_tsv(raw):
+              # OCR quotes are literal, never CSV delimiters.
+              if not raw.startswith('level\t'): raise ValueError('INVALID OCR OUTPUT')
+              rows={}; scores=[]
+              for line in raw.splitlines()[1:]:
+                  fields=line.split('\t',11)
+                  if len(fields)!=12 or fields[0]!='5': continue
+                  try: score=float(fields[10])
+                  except ValueError: continue
+                  word=fields[11].strip()
+                  if not word or not math.isfinite(score) or not 0<=score<=100: continue
+                  rows.setdefault(tuple(fields[2:5]),[]).append(word); scores.append(score)
+              return '\n'.join(' '.join(w) for w in rows.values()),sum(scores)/len(scores) if scores else 0
+          
+          
+          def bands(image):
+              _,mask=cv2.threshold(image,0,255,cv2.THRESH_BINARY_INV+cv2.THRESH_OTSU)
+              active=(np.count_nonzero(mask,axis=1)>=3).astype(np.uint8)
+              active=cv2.morphologyEx(active[:,None],cv2.MORPH_CLOSE,np.ones((7,1),np.uint8)).ravel()
+              edges=np.flatnonzero(np.diff(np.r_[0,active,0].astype(np.int16)))
+              out=[]
+              for top,bottom in zip(edges[::2],edges[1::2]):
+                  ys,xs=np.nonzero(mask[top:bottom]); height=bottom-top
+                  if len(xs)<35 or height<8 or xs.max()-xs.min()<35: continue
+                  if height>max(100,image.shape[0]*.14): return []
+                  out.append((int(top),int(bottom),int(xs.min()),int(xs.max())+1))
+              if not 2<=len(out)<=24: return []
+              heights=[b-a for a,b,_,_ in out]
+              return out if max(heights)<=2.5*np.median(heights) else []
+          
+          
+          def scripts(text):
+              return (sum('\u0600'<=c<='\u06ff' and c.isalpha() for c in text),sum(c.isascii() and c.isalpha() for c in text))
+          
+          def digits(text): return tuple(re.findall(r'\d+',normalized(text)))
+          
+          
+          def row_score(c,lang):
+              a,e=scripts(c.text); wrong=e if lang=='ar' else a if lang=='en' else 0
+              return c.confidence-60*wrong/max(1,a+e) if normalized(c.text) else -1000
+          
+          
+          def choose_line(candidates,lang):
+              opts=[c for c in candidates if normalized(c.text)]
+              if not opts: return None
+              return max(opts,key=lambda c:row_score(c,lang)+5*max((similarity(c.text,x.text) for x in opts if x is not c),default=0))
+          
+          
+          def read_lines(image,language,directory):
+              regions=bands(image)
+              if not regions: return None,(),0
+              rows=[]; flags=[]
+              for i,(top,bottom,left,right) in enumerate(regions):
+                  crop=image[max(0,top-5):bottom+5,max(0,left-5):right+5]
+                  def read(lang,psm,scale):
+                      z=cv2.resize(crop,None,fx=scale,fy=scale,interpolation=cv2.INTER_CUBIC) if scale!=1 else crop
+                      z=cv2.copyMakeBorder(z,30,30,30,30,cv2.BORDER_CONSTANT,value=255)
+                      return tess(z,lang,psm,f'row{i}_{lang}_{psm}_{scale}',directory)
+                  scale=max(1,min(2,52/max(1,bottom-top)))
+                  first=read(language,7,scale); opts=[first]; a,e=scripts(first.text)
+                  lang=language
+                  if language=='mixed':
+                      if a>2*e: lang='ar'
+                      elif e>2*a: lang='en'
+                      if lang=='ar': opts.append(read('ar',7,scale))
+                      elif lang=='mixed' or first.confidence<88: opts.extend([read('ar',7,scale),read('en',7,scale)])
+                  if lang=='ar' or not first.text or max(c.confidence for c in opts)<88:
+                      langs=['ar','en'] if lang=='mixed' else [lang]
+                      for lg in langs:
+                          opts.append(read(lg,13,1.5))
+                          if lg=='ar': opts.extend([read(lg,7,1.5),read(lg,13,2)])
+                  best=choose_line(opts,language)
+                  if best is None: flags.append('MISSING_LINE'); continue
+                  rows.append(best)
+                  if len({digits(c.text) for c in opts if c.text and c.confidence>=55})>1: flags.append('LINE_DIGIT_DISAGREEMENT')
+                  if best.confidence<85: flags.append('LOW_LINE_CONFIDENCE')
+              if not rows: return None,tuple(set(flags)),len(regions)
+              return Candidate('tesseract:regional','\n'.join(c.text for c in rows),sum(c.confidence for c in rows)/len(rows)),tuple(sorted(set(flags))),len(regions)
+          
+          
+          def transcribe(path, language='mixed', paddle=None, force_paddle=False):
               if language not in vision.LANGUAGES: raise ValueError('UNSUPPORTED LANGUAGE')
               gray,corrected=preprocess(path)
-              if int(gray.max())-int(gray.min())<5:
-                  return choose([])
-              with tempfile.TemporaryDirectory(prefix='nour-hybrid-') as tmp:
-                  candidates=[tess(corrected,language,6,'corrected6',tmp),tess(gray,language,11,'original11',tmp),tess(gray,language,6,'original6',tmp)]
-                  lines=line_candidate(corrected,language,tmp)
-                  if lines is not None: candidates.append(lines)
-                  # Whole-page alternative catches layout cases without combining or inventing words.
-                  if max(gray.shape)>700 and abs(len(candidates[0].text)-len(candidates[1].text))>20:
-                      candidates.append(tess(gray,language,3,'original3',tmp))
+              if int(gray.max())-int(gray.min())<5: return choose([])
+              flags=[]
+              with tempfile.TemporaryDirectory(prefix='nour-hybrid-v3-') as tmp:
+                  primary=tess(corrected,language,6,'page6',tmp); candidates=[primary]
+                  regional,region_flags,n=read_lines(corrected,language,tmp); flags.extend(region_flags)
+                  if regional: candidates.append(regional)
+                  if not regional or len(primary.text.splitlines())!=n or primary.confidence<88 or similarity(primary.text,regional.text)<.98:
+                      candidates.append(tess(gray,language,3 if not regional else 11,'page-alt',tmp))
+                  if not regional:
+                      # A second resolution helps dense Arabic page lines without using the source text.
+                      factor=min(1.5,3200/max(corrected.shape))
+                      if factor>1.05:
+                          enlarged=cv2.resize(corrected,None,fx=factor,fy=factor,interpolation=cv2.INTER_CUBIC)
+                          candidates.append(tess(enlarged,language,6,'page-scaled6',tmp))
+                          candidates.append(tess(enlarged,language,3,'page-scaled3',tmp))
+                  preferred=choose(candidates)
+                  use_paddle=force_paddle or not preferred.text or (preferred.mean_word_confidence or 0)<90 or not regional or bool(flags) or any(similarity(preferred.text,c.text)<.98 for c in candidates if c.text) or len({digits(c.text) for c in candidates if c.text})>1
               failure=None
-              if paddle is not None:
+              if paddle is not None and use_paddle:
                   try: candidates.append(paddle(corrected,language))
-                  except PaddleFailure as exc:
-                      failure=str(exc)
+                  except PaddleFailure as exc: failure=str(exc)
+              elif paddle is not None: flags.append('PADDLE_SKIPPED_FAST_PATH')
               result=choose(candidates)
-              if failure: result=replace(result,flags=result.flags+('PADDLE_FALLBACK',failure))
-              return result
-          
+              # For dense pages, ignore short variants in the ranking (but retain them as evidence).
+              # Use confidence and consensus on the entire plausible reading; never edit numbers.
+              if not regional and result.text:
+                  maxlen=max(len(normalized(c.text)) for c in candidates)
+                  full=[c for c in candidates if len(normalized(c.text))>=.90*maxlen]
+                  if full:
+                      def dense_rank(c):
+                          others=[x for x in full if x is not c]
+                          support=max((similarity(c.text,x.text) for x in others),default=0)
+                          numeric=sum(digits(x.text)==digits(c.text) for x in candidates if x is not c and x.text)/max(1,len([x for x in candidates if x is not c and x.text]))
+                          return .55*c.confidence/100+.30*support+.15*numeric
+                      # Within-engine confidence is more comparable; Paddle remains a second opinion.
+                      best=max(full,key=dense_rank)
+                      result=replace(result,text=best.text,engine=best.engine,mean_word_confidence=best.confidence,word_count=len(best.text.split()),agreement=max((similarity(best.text,c.text) for c in candidates if c.engine.split(':')[0]!=best.engine.split(':')[0]),default=None))
+              # Guard against a high-confidence but incomplete reading.
+              if regional and len(regional.text.splitlines())==n and len(primary.text.splitlines())<n and len(normalized(result.text))<.90*len(normalized(regional.text)):
+                  result=replace(result,text=regional.text,engine=regional.engine,mean_word_confidence=regional.confidence,word_count=len(regional.text.split()),agreement=max((similarity(regional.text,c.text) for c in candidates if c.engine.startswith('paddle:')),default=None))
+                  flags.append('COVERAGE_GUARD')
+              if failure: flags.extend(('PADDLE_FALLBACK',failure))
+              return replace(result,flags=tuple(dict.fromkeys(result.flags+tuple(flags))),needs_review=True)
           
           def main():
               p=argparse.ArgumentParser(description=__doc__); p.add_argument('image'); p.add_argument('--language',choices=vision.LANGUAGES,default='mixed'); p.add_argument('--paddle',action='store_true'); a=p.parse_args()
@@ -326,7 +414,7 @@ jobs:
           
           if __name__=='__main__': main()
           NOUR_HYBRID_PY
-          cat > "$RUNNER_TEMP/nour_ocr_v21/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
+          cat > "$RUNNER_TEMP/nour_ocr_v3/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
           """Offline OCR benchmark for authorized study. No student data, answering or messaging."""
           import argparse, hashlib, json, re, statistics, time, unittest, os, signal
           import numpy as np
@@ -396,8 +484,10 @@ jobs:
           
           def healthy_worker(pipe):
               while True:
-                  try: image,lang=pipe.recv()
+                  try: request=pipe.recv()
                   except EOFError: return
+                  if request is None: return
+                  image,lang=request
                   pipe.send(('ok',h.Candidate('paddle:mock','Text 123',99)))
           
           def slow_worker(pipe):
@@ -437,7 +527,7 @@ jobs:
               def test_second_engine_stub(self):
                   with TemporaryDirectory() as tmp:
                       p,lang,ref=fixture(tmp,'en_clear',0)
-                      r=h.transcribe(p,lang,paddle=lambda image,language:h.Candidate('paddle:mock','Study',95))
+                      r=h.transcribe(p,lang,paddle=lambda image,language:h.Candidate('paddle:mock','Study',95),force_paddle=True)
                       self.assertTrue(r.needs_review); self.assertTrue(any(c.engine=='paddle:mock' for c in r.candidates))
               def test_native_crash_contained(self):
                   backend=h.IsolatedPaddle(target=crash_worker,timeout=15)
@@ -463,7 +553,7 @@ jobs:
                   with TemporaryDirectory() as tmp:
                       path,lang,ref=fixture(tmp,'en_clear',0)
                       def fail(*args): raise h.PaddleFailure('PADDLE_TIMEOUT')
-                      r=h.transcribe(path,lang,paddle=fail)
+                      r=h.transcribe(path,lang,paddle=fail,force_paddle=True)
                       self.assertTrue(r.text and r.needs_review); self.assertIn('PADDLE_FALLBACK',r.flags)
                   self.assertIn('DIGIT_DISAGREEMENT',h.choose([h.Candidate('tesseract:x','Text 123',99),h.Candidate('paddle:en','Text 128',99)]).flags)
               def test_checkpoint(self):
@@ -475,69 +565,123 @@ jobs:
           def aggregate(rows):
               return {'n':len(rows),'cer':sum(x['char_errors'] for x in rows)/sum(x['chars'] for x in rows),'wer':sum(x['word_errors'] for x in rows)/sum(x['words'] for x in rows),'exact':sum(x['exact'] for x in rows),'digits_exact':sum(x['digits_exact'] for x in rows)}
           
-          def benchmark(count,paddle,pdf,output):
-              if not features.check('raqm'): raise RuntimeError('Arabic shaping support (libraqm) required')
-              backend=h.IsolatedPaddle() if paddle else None; rows=[]
-              expected=count*len(CATEGORIES)+(2 if pdf else 0)
-              save_report(output,{"complete":False,"expected":expected,"cases":[],"summary":{},"production_approval":False})
-              with TemporaryDirectory() as tmp:
-                  def evaluate(cat,path,lang,ref):
-                      t=time.monotonic(); old=vision.transcribe(path,lang); old_s=time.monotonic()-t
-                      t=time.monotonic(); new=h.transcribe(path,lang,paddle=backend); new_s=time.monotonic()-t
-                      if not new.needs_review: raise AssertionError('REVIEW BYPASS')
-                      row={'category':cat,'id':path.name,'baseline':measure(ref,old.text),'candidate':measure(ref,new.text),'baseline_s':old_s,'candidate_s':new_s,'engine':new.engine,'flags':new.flags,'agreement':new.agreement,'paddle_nonempty':any(c.engine.startswith('paddle:') for c in new.candidates)}
-                      rows.append(row)
-                      save_report(output,{"complete":False,"expected":expected,"cases":rows,"summary":{},"production_approval":False})
-                      print(f'{cat} {len(rows)} old_CER={row["baseline"]["char_errors"]/row["baseline"]["chars"]:.2%} new_CER={row["candidate"]["char_errors"]/row["candidate"]["chars"]:.2%} engine={new.engine} paddle_fallback={"PADDLE_FALLBACK" in new.flags} seconds={new_s:.2f}',flush=True)
-                  if pdf:
-                      p=Path(pdf)
-                      if hashlib.sha256(p.read_bytes()).hexdigest()!=PDF_SHA: raise ValueError('COURSE PDF CHANGED: REVIEW REFERENCE')
-                      with pymupdf.open(p) as doc:
-                          path=Path(tmp)/'page29.png'; doc[28].get_pixmap(dpi=150,alpha=False).save(path)
-                      evaluate('course_render',path,'ar',REFERENCE)
-                      tilted=Path(tmp)/'page29_tilt.jpg'
-                      with Image.open(path) as im: im.rotate(1.5,expand=True,fillcolor='white').convert('RGB').save(tilted,quality=70)
-                      evaluate('course_tilt',tilted,'ar',REFERENCE)
-                  # Large real page first, then interleaved miniature pass; no duplicate runs.
-                  for i in range(count):
-                      for cat in CATEGORIES:
-                          path,lang,ref=fixture(tmp,cat,i); evaluate(cat,path,lang,ref)
-                      if i==0:
-                          print('PREFLIGHT:',len(rows),'cases; real Paddle successes:',sum(r['paddle_nonempty'] for r in rows),flush=True)
-                          if paddle and not any(r['paddle_nonempty'] for r in rows):
-                              if backend: backend.close()
-                              print('PREFLIGHT FAILED: no usable Paddle result; checkpoint preserved',flush=True)
-                              return 3
-              if backend: backend.close()
-              summary={}
+          # Failed fixtures from the actual V2.1 run (one-based rows mapped to fixture indices).
+          FAILED={'ar_clear':(5,7,8,17,18),'mixed_clear':(1,7,11,17)}
+          CONTROLS=(('en_clear',0),('tilted',2),('jpeg',2))
+          
+          def summarize(rows):
+              out={}
               for cat in dict.fromkeys(r['category'] for r in rows):
-                  subset=[r for r in rows if r['category']==cat]; a=aggregate([r['baseline'] for r in subset]); b=aggregate([r['candidate'] for r in subset])
+                  subset=[r for r in rows if r['category']==cat]
+                  a=aggregate([r['baseline'] for r in subset]); b=aggregate([r['candidate'] for r in subset])
                   target=.01 if cat in ('ar_clear','en_clear') else .02 if cat=='mixed_clear' else .05
-                  worst=max(r["candidate"]["char_errors"]/r["candidate"]["chars"] for r in subset)
-                  passed=worst<=.10 and b['cer']<=target and b['digits_exact']==b['n'] and b['cer']<=a['cer'] and (not paddle or all(r['paddle_nonempty'] for r in subset))
-                  summary[cat]={'baseline':a,'candidate':b,'target_cer':target,'worst_case_cer':worst,'benchmark_target_met':passed,'median_candidate_s':statistics.median(r['candidate_s'] for r in subset)}
-                  print(f'SUMMARY {cat} n={b["n"]} baseline_CER={a["cer"]:.2%} candidate_CER={b["cer"]:.2%} candidate_WER={b["wer"]:.2%} digits={b["digits_exact"]}/{b["n"]} TARGET={"MET" if passed else "NOT_MET"}',flush=True)
-              target_met=all(v['benchmark_target_met'] for v in summary.values())
-              report={'complete':len(rows)==expected,'expected':expected,'paddle_requested':paddle,'paddle_successes':sum(r['paddle_nonempty'] for r in rows),'paddle_fallbacks':sum('PADDLE_FALLBACK' in r['flags'] for r in rows),'generated_images':count*len(CATEGORIES),'course_images':sum(r['category'].startswith('course_') for r in rows),'summary':summary,'cases':rows,'benchmark_target_met':target_met,'independent_camera_review':'PENDING','production_approval':False}
-              save_report(output,report)
-              print('BENCHMARK TARGET:', 'MET' if target_met else 'NOT MET'); print('REAL CAMERA VALIDATION: PENDING; PRODUCTION: NOT APPROVED')
-              return 0 if target_met else 2
+                  worst=max(r['candidate']['char_errors']/r['candidate']['chars'] for r in subset)
+                  passed=worst<=.10 and b['cer']<=target and b['digits_exact']==b['n'] and b['cer']<=a['cer']
+                  out[cat]={'baseline':a,'candidate':b,'target_cer':target,'worst_case_cer':worst,'benchmark_target_met':passed,'median_candidate_s':statistics.median(r['candidate_s'] for r in subset)}
+              return out
+          
+          
+          def benchmark(count,paddle,pdf,output,preflight_only=False,full_after_failed=False):
+              if not features.check('raqm'): raise RuntimeError('Arabic shaping support required')
+              backend=h.IsolatedPaddle() if paddle else None
+              rows=[]; seen=set(); preflight=[]
+              expected=count*len(CATEGORIES)+(2 if pdf else 0)
+              def report(status,preflight_result=None):
+                  summary=summarize(rows)
+                  real_ok=not paddle or (all(r['paddle_nonempty'] for r in rows if r['force_paddle']) and any(r['paddle_nonempty'] for r in rows) and not any('PADDLE_FALLBACK' in r['flags'] for r in rows))
+                  complete=len(rows)==expected and not preflight_only
+                  obj={'version':h.VERSION,'status':status,'complete':complete,'expected':expected,'paddle_requested':paddle,'paddle_successes':sum(r['paddle_nonempty'] for r in rows),'paddle_fallbacks':sum('PADDLE_FALLBACK' in r['flags'] for r in rows),'paddle_fast_skips':sum('PADDLE_SKIPPED_FAST_PATH' in r['flags'] for r in rows),'preflight_target_met':preflight_result,'summary':summary,'cases':rows,'benchmark_target_met':bool(paddle and complete and real_ok and preflight_result is True and all(v['benchmark_target_met'] for v in summary.values())),'independent_camera_review':'PENDING','production_approval':False}
+                  save_report(output,obj);return obj
+              report('STARTED')
+              try:
+                  with TemporaryDirectory() as tmp:
+                      def evaluate(cat,path,lang,ref,force=False):
+                          if (cat,path.name) in seen: return
+                          t=time.monotonic(); old=vision.transcribe(path,lang); old_s=time.monotonic()-t
+                          t=time.monotonic(); new=h.transcribe(path,lang,paddle=backend,force_paddle=force); new_s=time.monotonic()-t
+                          if not new.needs_review: raise AssertionError('REVIEW BYPASS')
+                          row={'category':cat,'id':path.name,'baseline':measure(ref,old.text),'candidate':measure(ref,new.text),'baseline_s':old_s,'candidate_s':new_s,'engine':new.engine,'flags':new.flags,'agreement':new.agreement,'force_paddle':force,'paddle_nonempty':any(c.engine.startswith('paddle:') and c.text.strip() for c in new.candidates)}
+                          rows.append(row);seen.add((cat,path.name));report('RUNNING')
+                          print(f'{cat} {path.name} {len(rows)}/{expected} old_CER={row["baseline"]["char_errors"]/row["baseline"]["chars"]:.2%} new_CER={row["candidate"]["char_errors"]/row["candidate"]["chars"]:.2%} digits={row["candidate"]["digits_exact"]} engine={new.engine} seconds={new_s:.2f}',flush=True)
+                      if pdf:
+                          p=Path(pdf)
+                          if hashlib.sha256(p.read_bytes()).hexdigest()!=PDF_SHA: raise ValueError('COURSE PDF CHANGED: REVIEW REFERENCE')
+                          with pymupdf.open(p) as doc:
+                              path=Path(tmp)/'page29.png';doc[28].get_pixmap(dpi=150,alpha=False).save(path)
+                          evaluate('course_render',path,'ar',REFERENCE,True)
+                          tilted=Path(tmp)/'page29_tilt.jpg'
+                          with Image.open(path) as im: im.rotate(1.5,expand=True,fillcolor='white').convert('RGB').save(tilted,quality=70)
+                          evaluate('course_tilt',tilted,'ar',REFERENCE,True)
+                      # Known failure cases first; compare each with its original reference.
+                      for cat,indices in FAILED.items():
+                          for i in indices:
+                              if i<count:
+                                  path,lang,ref=fixture(tmp,cat,i);evaluate(cat,path,lang,ref,True)
+                      for cat,i in CONTROLS:
+                          if i<count:
+                              path,lang,ref=fixture(tmp,cat,i);evaluate(cat,path,lang,ref,True)
+                      preflight=list(rows); summary=summarize(preflight)
+                      gate=all(v['benchmark_target_met'] for v in summary.values()) and (not paddle or all(r['paddle_nonempty'] for r in preflight))
+                      print('PREFLIGHT:',len(preflight),'cases;', 'MET' if gate else 'NOT MET',flush=True)
+                      report('PREFLIGHT_MET' if gate else 'PREFLIGHT_NOT_MET',gate)
+                      if preflight_only or (not gate and not full_after_failed):
+                          obj=report('PREFLIGHT_ONLY' if preflight_only else 'PREFLIGHT_NOT_MET',gate)
+                          for cat,v in obj['summary'].items(): print('SUMMARY',cat,v,flush=True)
+                          return 0 if gate else 2
+                      for i in range(count):
+                          for cat in CATEGORIES:
+                              path,lang,ref=fixture(tmp,cat,i);evaluate(cat,path,lang,ref)
+                      obj=report('COMPLETE',gate)
+                      for cat,v in obj['summary'].items(): print('SUMMARY',cat,v,flush=True)
+                      print('BENCHMARK TARGET:', 'MET' if obj['benchmark_target_met'] else 'NOT MET',flush=True)
+                      return 0 if obj['benchmark_target_met'] else 2
+              except Exception:
+                  report('ERROR');raise
+              finally:
+                  if backend: backend.close()
+                  print('REAL CAMERA VALIDATION: PENDING; PRODUCTION: NOT APPROVED',flush=True)
+          
+          class V3Checks(unittest.TestCase):
+              def test_literal_quotes(self):
+                  raw='level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t0\t0\t10\t10\t90\t"word\n5\t1\t1\t1\t1\t2\t10\t0\t10\t10\t95\t123\n'
+                  self.assertEqual(h.parse_strict_tsv(raw),('"word 123',92.5))
+              def test_digits_no_rewrite(self):
+                  a=h.Candidate('tesseract:a','Number 12',90);b=h.Candidate('tesseract:b','Number 13',95)
+                  self.assertIn(h.choose_line([a,b],'en').text,('Number 12','Number 13'))
+              def test_line_bands(self):
+                  z=np.full((100,200),255,dtype=np.uint8);z[10:30,20:180]=0;z[60:80,20:180]=0
+                  self.assertEqual(len(h.bands(z)),2)
+              def test_review_fast_path(self):
+                  from unittest.mock import patch
+                  with TemporaryDirectory() as tmp:
+                      p,lang,ref=fixture(tmp,'en_clear',0)
+                      cand=h.Candidate('tesseract:fake','Line one\nLine 123',99)
+                      calls=[]
+                      with patch.object(h,'tess',return_value=cand),patch.object(h,'read_lines',return_value=(cand,(),2)):
+                          r=h.transcribe(p,lang,paddle=lambda *a:calls.append(a))
+                      self.assertFalse(calls);self.assertIn('PADDLE_SKIPPED_FAST_PATH',r.flags);self.assertTrue(r.needs_review)
+              def test_failure_indices(self):
+                  self.assertEqual(sum(len(x) for x in FAILED.values()),9)
           
           if __name__=='__main__':
-              ap=argparse.ArgumentParser(); ap.add_argument('--count',type=int,default=20); ap.add_argument('--paddle',action='store_true'); ap.add_argument('--pdf'); ap.add_argument('--output',default='ocr_report.json'); ap.add_argument('--checks-only',action='store_true'); a=ap.parse_args()
-              if not 1<=a.count<=20: ap.error('count must be 1..20')
-              suite=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Checks))
-              if not suite.wasSuccessful(): raise SystemExit(1)
-              if not a.checks_only: raise SystemExit(benchmark(a.count,a.paddle,a.pdf,a.output))
+              ap=argparse.ArgumentParser();ap.add_argument('--count',type=int,default=20);ap.add_argument('--paddle',action='store_true');ap.add_argument('--pdf');ap.add_argument('--output',default='ocr_report.json');ap.add_argument('--checks-only',action='store_true');ap.add_argument('--preflight-only',action='store_true');ap.add_argument('--full-after-failed',action='store_true');a=ap.parse_args()
+              if not 1<=a.count<=20:ap.error('count must be 1..20')
+              suite=unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(Checks),unittest.defaultTestLoader.loadTestsFromTestCase(V3Checks)])
+              if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():raise SystemExit(1)
+              if not a.checks_only:raise SystemExit(benchmark(a.count,a.paddle,a.pdf,a.output,a.preflight_only,a.full_after_failed))
           NOUR_ACCEPTANCE_PY
-          python -m py_compile "$RUNNER_TEMP/nour_ocr_v21/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v21/ocr_v2_acceptance.py"
+          python -m py_compile "$RUNNER_TEMP/nour_ocr_v3/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v3/ocr_v2_acceptance.py"
       - name: Existing central regression tests
         run: python test_system.py
-      - name: A6.2 V2.1 course-first preflight and two-engine benchmark
-        timeout-minutes: 48
+      - name: A6.2 V3.0 targeted failure-first gate and adaptive benchmark
+        timeout-minutes: 50
+        env:
+          FULL_AFTER_FAILED: ${{ inputs.full_after_failed }}
         run: |
           ulimit -c 0
-          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v21/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json"
+          args=()
+          if [[ "$FULL_AFTER_FAILED" == "true" ]]; then args+=(--full-after-failed); fi
+          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v3/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json" "${args[@]}"
       - name: Report metrics even if targets are missed
         if: always()
         run: |
@@ -546,12 +690,13 @@ jobs:
           from pathlib import Path
           p=Path(os.environ['RUNNER_TEMP'])/'ocr_report.json'
           with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a',encoding='utf-8') as f:
-              f.write('## A6.2 V2.1 candidate benchmark\n')
+              f.write('## A6.2 V3.0 candidate benchmark\n')
               if not p.exists(): f.write('No checkpoint: see failed step.\n')
               else:
                   report=json.loads(p.read_text()); rows=report['cases']
+                  f.write(f'Preflight: {report.get("preflight_target_met")}; status: {report.get("status")}.\n\n')
                   f.write(f'Completed {len(rows)}/{report["expected"]}; complete={report["complete"]}.\n\n')
-                  f.write(f'Nonempty Paddle results: {sum(r["paddle_nonempty"] for r in rows)}. Fallbacks: {sum("PADDLE_FALLBACK" in r["flags"] for r in rows)}.\n\n')
+                  f.write(f'Nonempty Paddle results: {sum(r["paddle_nonempty"] for r in rows)}. Fallbacks: {sum("PADDLE_FALLBACK" in r["flags"] for r in rows)}. Fast-path skips: {report.get("paddle_fast_skips",0)}.\n\n')
                   f.write('|Category|Images|Legacy CER|Candidate CER|Worst case CER|Digits exact|Target|\n|---|---:|---:|---:|---:|---:|---|\n')
                   for cat in dict.fromkeys(r['category'] for r in rows):
                       subset=[r for r in rows if r['category']==cat]
@@ -568,7 +713,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nour-ocr-v21-report
+          name: nour-ocr-v3-report
           path: ${{ runner.temp }}/ocr_report.json
           if-no-files-found: warn
           retention-days: 7
