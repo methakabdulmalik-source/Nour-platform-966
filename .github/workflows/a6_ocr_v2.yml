@@ -1,4 +1,4 @@
-name: Nour - A6.2 Hybrid OCR V2 Candidate
+name: Nour - A6.2 Hybrid OCR V2.1 Candidate
 on:
   workflow_dispatch:
 permissions:
@@ -9,10 +9,11 @@ concurrency:
 jobs:
   ocr-acceptance:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       PYTHONUNBUFFERED: '1'
       OMP_THREAD_LIMIT: '1'
+      OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
       MKL_NUM_THREADS: '1'
       PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
@@ -33,24 +34,28 @@ jobs:
           python -m pip install -r requirements.txt 'numpy==1.26.4' 'opencv-contrib-python==4.10.0.84' 'paddlepaddle==3.2.0' 'paddleocr==3.3.2'
           python -m pip check
           python -m py_compile vision.py
-          python -c 'import paddle, paddleocr, cv2; print("PaddlePaddle",paddle.__version__,"PaddleOCR",paddleocr.__version__,"OpenCV",cv2.__version__)'
+          python -c 'from importlib.metadata import version; print({p:version(p) for p in ("paddlepaddle","paddleocr","opencv-contrib-python")})'
           tesseract --version
       - name: Prepare isolated candidate engine and benchmark
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/nour_ocr_v2"
-          cat > "$RUNNER_TEMP/nour_ocr_v2/vision_hybrid.py" <<'NOUR_HYBRID_PY'
+          mkdir -p "$RUNNER_TEMP/nour_ocr_v21"
+          cat > "$RUNNER_TEMP/nour_ocr_v21/vision_hybrid.py" <<'NOUR_HYBRID_PY'
           """Experimental offline OCR for authorized study. No solving, networking or messaging.
           Keep vision.py intact until independent acceptance. All output needs human review.
           """
           import argparse
           import json
           import math
+          import multiprocessing as mp
+          import os
+          import signal
+          import resource
           import re
           import subprocess
           import tempfile
           import unicodedata
-          from dataclasses import asdict, dataclass
+          from dataclasses import asdict, dataclass, replace
           from pathlib import Path
           from difflib import SequenceMatcher
           import cv2
@@ -58,7 +63,7 @@ jobs:
           from PIL import Image, ImageOps
           import vision
           
-          VERSION = '2.0-candidate'
+          VERSION = '2.1-candidate'
           
           @dataclass(frozen=True)
           class Candidate:
@@ -91,13 +96,19 @@ jobs:
               candidates = tuple(c for c in candidates if normalized(c.text))
               if not candidates:
                   return HybridResult('', None, 0, True, 'none', None, ('NO_TEXT',), ())
-              # Favor complete readings, then corroboration. Confidence is only a heuristic,
-              # not calibrated accuracy; never present it as a probability of correctness.
+              # Deduplicate variants; consensus between engines outranks repeated variants of one engine.
               largest = max(len(normalized(c.text)) for c in candidates)
               def rank(c):
-                  peers = [similarity(c.text, p.text) for p in candidates if p is not c]
-                  return (.55 * len(normalized(c.text))/largest + .30 * (sum(peers)/len(peers) if peers else 0)
-                          + .15 * c.confidence/100)
+                  cross = [similarity(c.text,p.text) for p in candidates
+                           if p.engine.split(':')[0] != c.engine.split(':')[0]]
+                  same = [similarity(c.text,p.text) for p in candidates
+                          if p is not c and p.engine.split(':')[0] == c.engine.split(':')[0]]
+                  if len({p.engine.split(':')[0] for p in candidates}) == 1:
+                      # Preserve V2.0 selection when the second engine is unavailable.
+                      return .55*len(normalized(c.text))/largest + .30*(sum(same)/len(same) if same else 0) + .15*c.confidence/100
+                  # Cross-engine corroboration, completeness and within-family support are heuristics.
+                  return (.43 * max(cross, default=0) + .32 * len(normalized(c.text))/largest
+                          + .15 * max(same, default=0) + .10*c.confidence/100)
               best = max(candidates, key=rank)
               independent = [similarity(best.text, c.text) for c in candidates
                              if c.engine.split(':')[0] != best.engine.split(':')[0]]
@@ -106,6 +117,7 @@ jobs:
               if agreement is None: flags.append('SECOND_ENGINE_MISSING')
               elif agreement < .99: flags.append('ENGINE_DISAGREEMENT')
               if any(len(normalized(c.text)) < .9 * largest for c in candidates): flags.append('POSSIBLE_MISSING_TEXT')
+              if len({tuple(re.findall(r'\d+',normalized(c.text))) for c in candidates}) > 1: flags.append('DIGIT_DISAGREEMENT')
               if best.confidence < 85: flags.append('LOW_ENGINE_SCORE')
               return HybridResult(best.text, round(best.confidence,2), len(best.text.split()), True,
                                   best.engine, agreement, tuple(flags), candidates)
@@ -199,7 +211,11 @@ jobs:
                   if lang not in self.models:
                       self.models[lang]=PaddleOCR(lang=lang,ocr_version='PP-OCRv5',device='cpu',
                           use_doc_orientation_classify=False,use_doc_unwarping=False,use_textline_orientation=False,
-                          enable_mkldnn=False,cpu_threads=2,text_rec_score_thresh=0.0)
+                          enable_mkldnn=False,cpu_threads=1,text_det_limit_side_len=1600,
+                          text_det_limit_type='max',text_rec_score_thresh=0.0)
+                  h,w=image.shape
+                  scale=min(1.0,1600/max(h,w),math.sqrt(1_500_000/(h*w)))
+                  if scale<1: image=cv2.resize(image,(max(1,int(w*scale)),max(1,int(h*scale))),interpolation=cv2.INTER_AREA)
                   results=list(self.models[lang].predict(cv2.cvtColor(image,cv2.COLOR_GRAY2BGR)))
                   if len(results)!=1: raise RuntimeError('INVALID PADDLE PAGE COUNT')
                   obj=results[0].json
@@ -216,6 +232,69 @@ jobs:
                   return Candidate('paddle:'+lang,'\n'.join(t for t,s in rows),100*sum(s for t,s in rows)/len(rows) if rows else 0)
           
           
+          
+          class PaddleFailure(RuntimeError):
+              pass
+          
+          
+          def paddle_worker(pipe):
+              # Native segfaults must never terminate the benchmark parent.
+              resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+              cv2.setNumThreads(1)
+              model=PaddleBackend()
+              try:
+                  while True:
+                      request=pipe.recv()
+                      if request is None: break
+                      image,language=request
+                      try:
+                          result=model(image,language)
+                          if len(result.text)>100_000: raise ValueError('RESULT TOO LARGE')
+                          pipe.send(('ok',result))
+                      except Exception as exc:
+                          pipe.send(('error',type(exc).__name__))
+              except (EOFError,BrokenPipeError):
+                  pass
+              finally:
+                  pipe.close()
+          
+          
+          class IsolatedPaddle:
+              def __init__(self, target=paddle_worker, timeout=180, recycle=10):
+                  self.target=target; self.timeout=timeout; self.recycle=recycle
+                  self.proc=None; self.pipe=None; self.used=0
+              def close(self):
+                  if self.pipe is not None:
+                      self.pipe.close(); self.pipe=None
+                  if self.proc is not None:
+                      self.proc.join(.25)
+                      if self.proc.is_alive(): self.proc.terminate(); self.proc.join(2)
+                      if self.proc.is_alive(): self.proc.kill(); self.proc.join(2)
+                      self.proc.close(); self.proc=None
+                  self.used=0
+              def __call__(self,image,language):
+                  if self.proc is not None and (self.used>=self.recycle or not self.proc.is_alive()): self.close()
+                  if self.proc is None:
+                      ctx=mp.get_context('spawn'); parent,child=ctx.Pipe()
+                      self.pipe=parent; self.proc=ctx.Process(target=self.target,args=(child,),daemon=True)
+                      try: self.proc.start()
+                      finally: child.close()
+                  try:
+                      self.pipe.send((image,language))
+                      if not self.pipe.poll(self.timeout): raise PaddleFailure('PADDLE_TIMEOUT')
+                      status,result=self.pipe.recv()
+                      if status!='ok': raise PaddleFailure('PADDLE_WORKER_ERROR:'+str(result))
+                      if not isinstance(result,Candidate): raise PaddleFailure('PADDLE_BAD_RESULT')
+                      self.used+=1
+                      return result
+                  except (EOFError,BrokenPipeError,ConnectionResetError,OSError) as exc:
+                      self.proc.join(.2)
+                      code=self.proc.exitcode
+                      raise PaddleFailure('PADDLE_WORKER_EXIT:'+str(code)) from exc
+                  finally:
+                      # Recreate the worker on any failed request, even if it is still alive.
+                      if __import__('sys').exc_info()[0] is not None: self.close()
+          
           def transcribe(path, language='mixed', paddle=None):
               if language not in vision.LANGUAGES: raise ValueError('UNSUPPORTED LANGUAGE')
               gray,corrected=preprocess(path)
@@ -228,19 +307,29 @@ jobs:
                   # Whole-page alternative catches layout cases without combining or inventing words.
                   if max(gray.shape)>700 and abs(len(candidates[0].text)-len(candidates[1].text))>20:
                       candidates.append(tess(gray,language,3,'original3',tmp))
-              if paddle is not None: candidates.append(paddle(corrected,language))
-              return choose(candidates)
+              failure=None
+              if paddle is not None:
+                  try: candidates.append(paddle(corrected,language))
+                  except PaddleFailure as exc:
+                      failure=str(exc)
+              result=choose(candidates)
+              if failure: result=replace(result,flags=result.flags+('PADDLE_FALLBACK',failure))
+              return result
           
           
           def main():
               p=argparse.ArgumentParser(description=__doc__); p.add_argument('image'); p.add_argument('--language',choices=vision.LANGUAGES,default='mixed'); p.add_argument('--paddle',action='store_true'); a=p.parse_args()
-              print(json.dumps(asdict(transcribe(a.image,a.language,PaddleBackend() if a.paddle else None)),ensure_ascii=False,indent=2))
+              backend=IsolatedPaddle() if a.paddle else None
+              try: print(json.dumps(asdict(transcribe(a.image,a.language,backend)),ensure_ascii=False,indent=2))
+              finally:
+                  if backend: backend.close()
           
           if __name__=='__main__': main()
           NOUR_HYBRID_PY
-          cat > "$RUNNER_TEMP/nour_ocr_v2/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
+          cat > "$RUNNER_TEMP/nour_ocr_v21/ocr_v2_acceptance.py" <<'NOUR_ACCEPTANCE_PY'
           """Offline OCR benchmark for authorized study. No student data, answering or messaging."""
-          import argparse, hashlib, json, re, statistics, time, unittest
+          import argparse, hashlib, json, re, statistics, time, unittest, os, signal
+          import numpy as np
           from pathlib import Path
           from tempfile import TemporaryDirectory
           from PIL import Image, ImageDraw, ImageFont, ImageFilter, features
@@ -299,6 +388,28 @@ jobs:
               else: image.save(path)
               return path,lang,'\n'.join(rows)
           
+          def crash_worker(pipe):
+              import resource
+              resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+              pipe.recv()
+              os.kill(os.getpid(),signal.SIGSEGV)
+          
+          def healthy_worker(pipe):
+              while True:
+                  try: image,lang=pipe.recv()
+                  except EOFError: return
+                  pipe.send(('ok',h.Candidate('paddle:mock','Text 123',99)))
+          
+          def slow_worker(pipe):
+              pipe.recv(); time.sleep(60)
+          
+          def save_report(output,report):
+              path=Path(output); path.parent.mkdir(parents=True,exist_ok=True)
+              tmp=path.with_suffix('.tmp')
+              with tmp.open('w',encoding='utf8') as f:
+                  json.dump(report,f,indent=2); f.flush(); os.fsync(f.fileno())
+              os.replace(tmp,path)
+          
           class Checks(unittest.TestCase):
               def test_normalization(self): self.assertEqual(h.normalized(' A\n  ب 12! '),'A ب 12!')
               def test_empty(self): self.assertEqual(h.choose([]).flags,('NO_TEXT',))
@@ -328,24 +439,56 @@ jobs:
                       p,lang,ref=fixture(tmp,'en_clear',0)
                       r=h.transcribe(p,lang,paddle=lambda image,language:h.Candidate('paddle:mock','Study',95))
                       self.assertTrue(r.needs_review); self.assertTrue(any(c.engine=='paddle:mock' for c in r.candidates))
+              def test_native_crash_contained(self):
+                  backend=h.IsolatedPaddle(target=crash_worker,timeout=15)
+                  try:
+                      with self.assertRaisesRegex(h.PaddleFailure,'PADDLE_WORKER_EXIT:-11'): backend(np.zeros((20,20),dtype=np.uint8),'en')
+                      self.assertIsNone(backend.proc)
+                      backend.target=healthy_worker
+                      self.assertEqual(backend(np.zeros((20,20),dtype=np.uint8),'en').text,'Text 123')
+                  finally: backend.close()
+              def test_timeout_contained(self):
+                  backend=h.IsolatedPaddle(target=slow_worker,timeout=.4)
+                  try:
+                      with self.assertRaisesRegex(h.PaddleFailure,'PADDLE_TIMEOUT'): backend(np.zeros((20,20),dtype=np.uint8),'en')
+                      self.assertIsNone(backend.proc)
+                  finally: backend.close()
+              def test_recycling(self):
+                  backend=h.IsolatedPaddle(target=healthy_worker,timeout=15,recycle=1)
+                  try:
+                      for _ in range(2): self.assertEqual(backend(np.zeros((20,20),dtype=np.uint8),'en').text,'Text 123')
+                      self.assertEqual(backend.used,1)
+                  finally: backend.close()
+              def test_fallback_and_digits(self):
+                  with TemporaryDirectory() as tmp:
+                      path,lang,ref=fixture(tmp,'en_clear',0)
+                      def fail(*args): raise h.PaddleFailure('PADDLE_TIMEOUT')
+                      r=h.transcribe(path,lang,paddle=fail)
+                      self.assertTrue(r.text and r.needs_review); self.assertIn('PADDLE_FALLBACK',r.flags)
+                  self.assertIn('DIGIT_DISAGREEMENT',h.choose([h.Candidate('tesseract:x','Text 123',99),h.Candidate('paddle:en','Text 128',99)]).flags)
+              def test_checkpoint(self):
+                  with TemporaryDirectory() as tmp:
+                      p=Path(tmp)/'report.json'; save_report(p,{'cases':[1]}); save_report(p,{'cases':[1,2]})
+                      self.assertEqual(json.loads(p.read_text())['cases'],[1,2]); self.assertFalse(p.with_suffix('.tmp').exists())
+          
           
           def aggregate(rows):
               return {'n':len(rows),'cer':sum(x['char_errors'] for x in rows)/sum(x['chars'] for x in rows),'wer':sum(x['word_errors'] for x in rows)/sum(x['words'] for x in rows),'exact':sum(x['exact'] for x in rows),'digits_exact':sum(x['digits_exact'] for x in rows)}
           
           def benchmark(count,paddle,pdf,output):
               if not features.check('raqm'): raise RuntimeError('Arabic shaping support (libraqm) required')
-              backend=h.PaddleBackend() if paddle else None; rows=[]
+              backend=h.IsolatedPaddle() if paddle else None; rows=[]
+              expected=count*len(CATEGORIES)+(2 if pdf else 0)
+              save_report(output,{"complete":False,"expected":expected,"cases":[],"summary":{},"production_approval":False})
               with TemporaryDirectory() as tmp:
                   def evaluate(cat,path,lang,ref):
                       t=time.monotonic(); old=vision.transcribe(path,lang); old_s=time.monotonic()-t
                       t=time.monotonic(); new=h.transcribe(path,lang,paddle=backend); new_s=time.monotonic()-t
                       if not new.needs_review: raise AssertionError('REVIEW BYPASS')
-                      row={'category':cat,'baseline':measure(ref,old.text),'candidate':measure(ref,new.text),'baseline_s':old_s,'candidate_s':new_s,'engine':new.engine,'flags':new.flags,'agreement':new.agreement,'paddle_nonempty':any(c.engine.startswith('paddle:') for c in new.candidates)}
+                      row={'category':cat,'id':path.name,'baseline':measure(ref,old.text),'candidate':measure(ref,new.text),'baseline_s':old_s,'candidate_s':new_s,'engine':new.engine,'flags':new.flags,'agreement':new.agreement,'paddle_nonempty':any(c.engine.startswith('paddle:') for c in new.candidates)}
                       rows.append(row)
-                      print(f'{cat} {len(rows)} old_CER={row["baseline"]["char_errors"]/row["baseline"]["chars"]:.2%} new_CER={row["candidate"]["char_errors"]/row["candidate"]["chars"]:.2%} engine={new.engine} seconds={new_s:.2f}',flush=True)
-                  for cat in CATEGORIES:
-                      for i in range(count):
-                          path,lang,ref=fixture(tmp,cat,i); evaluate(cat,path,lang,ref)
+                      save_report(output,{"complete":False,"expected":expected,"cases":rows,"summary":{},"production_approval":False})
+                      print(f'{cat} {len(rows)} old_CER={row["baseline"]["char_errors"]/row["baseline"]["chars"]:.2%} new_CER={row["candidate"]["char_errors"]/row["candidate"]["chars"]:.2%} engine={new.engine} paddle_fallback={"PADDLE_FALLBACK" in new.flags} seconds={new_s:.2f}',flush=True)
                   if pdf:
                       p=Path(pdf)
                       if hashlib.sha256(p.read_bytes()).hexdigest()!=PDF_SHA: raise ValueError('COURSE PDF CHANGED: REVIEW REFERENCE')
@@ -355,16 +498,28 @@ jobs:
                       tilted=Path(tmp)/'page29_tilt.jpg'
                       with Image.open(path) as im: im.rotate(1.5,expand=True,fillcolor='white').convert('RGB').save(tilted,quality=70)
                       evaluate('course_tilt',tilted,'ar',REFERENCE)
+                  # Large real page first, then interleaved miniature pass; no duplicate runs.
+                  for i in range(count):
+                      for cat in CATEGORIES:
+                          path,lang,ref=fixture(tmp,cat,i); evaluate(cat,path,lang,ref)
+                      if i==0:
+                          print('PREFLIGHT:',len(rows),'cases; real Paddle successes:',sum(r['paddle_nonempty'] for r in rows),flush=True)
+                          if paddle and not any(r['paddle_nonempty'] for r in rows):
+                              if backend: backend.close()
+                              print('PREFLIGHT FAILED: no usable Paddle result; checkpoint preserved',flush=True)
+                              return 3
+              if backend: backend.close()
               summary={}
               for cat in dict.fromkeys(r['category'] for r in rows):
                   subset=[r for r in rows if r['category']==cat]; a=aggregate([r['baseline'] for r in subset]); b=aggregate([r['candidate'] for r in subset])
                   target=.01 if cat in ('ar_clear','en_clear') else .02 if cat=='mixed_clear' else .05
-                  passed=b['cer']<=target and b['digits_exact']==b['n'] and b['cer']<=a['cer'] and (not paddle or all(r['paddle_nonempty'] for r in subset))
-                  summary[cat]={'baseline':a,'candidate':b,'target_cer':target,'benchmark_target_met':passed,'median_candidate_s':statistics.median(r['candidate_s'] for r in subset)}
+                  worst=max(r["candidate"]["char_errors"]/r["candidate"]["chars"] for r in subset)
+                  passed=worst<=.10 and b['cer']<=target and b['digits_exact']==b['n'] and b['cer']<=a['cer'] and (not paddle or all(r['paddle_nonempty'] for r in subset))
+                  summary[cat]={'baseline':a,'candidate':b,'target_cer':target,'worst_case_cer':worst,'benchmark_target_met':passed,'median_candidate_s':statistics.median(r['candidate_s'] for r in subset)}
                   print(f'SUMMARY {cat} n={b["n"]} baseline_CER={a["cer"]:.2%} candidate_CER={b["cer"]:.2%} candidate_WER={b["wer"]:.2%} digits={b["digits_exact"]}/{b["n"]} TARGET={"MET" if passed else "NOT_MET"}',flush=True)
               target_met=all(v['benchmark_target_met'] for v in summary.values())
-              report={'paddle_real':paddle,'generated_images':count*len(CATEGORIES),'course_images':sum(r['category'].startswith('course_') for r in rows),'summary':summary,'cases':rows,'benchmark_target_met':target_met,'independent_camera_review':'PENDING','production_approval':False}
-              Path(output).write_text(json.dumps(report,indent=2),encoding='utf8')
+              report={'complete':len(rows)==expected,'expected':expected,'paddle_requested':paddle,'paddle_successes':sum(r['paddle_nonempty'] for r in rows),'paddle_fallbacks':sum('PADDLE_FALLBACK' in r['flags'] for r in rows),'generated_images':count*len(CATEGORIES),'course_images':sum(r['category'].startswith('course_') for r in rows),'summary':summary,'cases':rows,'benchmark_target_met':target_met,'independent_camera_review':'PENDING','production_approval':False}
+              save_report(output,report)
               print('BENCHMARK TARGET:', 'MET' if target_met else 'NOT MET'); print('REAL CAMERA VALIDATION: PENDING; PRODUCTION: NOT APPROVED')
               return 0 if target_met else 2
           
@@ -375,12 +530,14 @@ jobs:
               if not suite.wasSuccessful(): raise SystemExit(1)
               if not a.checks_only: raise SystemExit(benchmark(a.count,a.paddle,a.pdf,a.output))
           NOUR_ACCEPTANCE_PY
-          python -m py_compile "$RUNNER_TEMP/nour_ocr_v2/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v2/ocr_v2_acceptance.py"
+          python -m py_compile "$RUNNER_TEMP/nour_ocr_v21/vision_hybrid.py" "$RUNNER_TEMP/nour_ocr_v21/ocr_v2_acceptance.py"
       - name: Existing central regression tests
         run: python test_system.py
-      - name: A6.2 real two-engine benchmark (100 generated images plus course page)
+      - name: A6.2 V2.1 course-first preflight and two-engine benchmark
+        timeout-minutes: 48
         run: |
-          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v2/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json"
+          ulimit -c 0
+          PYTHONPATH="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/nour_ocr_v21/ocr_v2_acceptance.py" --count 20 --paddle --pdf courses/SLM183/combined/complete_course.pdf --output "$RUNNER_TEMP/ocr_report.json"
       - name: Report metrics even if targets are missed
         if: always()
         run: |
@@ -388,17 +545,30 @@ jobs:
           import json, os
           from pathlib import Path
           p=Path(os.environ['RUNNER_TEMP'])/'ocr_report.json'
-          summary=Path(os.environ['GITHUB_STEP_SUMMARY'])
-          with summary.open('a',encoding='utf-8') as f:
-              f.write('## A6.2 candidate benchmark\n')
-              if not p.exists(): f.write('Benchmark incomplete: see failed step.\n')
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a',encoding='utf-8') as f:
+              f.write('## A6.2 V2.1 candidate benchmark\n')
+              if not p.exists(): f.write('No checkpoint: see failed step.\n')
               else:
-                  report=json.loads(p.read_text())
-                  f.write('|Category|Images|Legacy CER|Candidate CER|Candidate WER|Digits exact|Target|\n|---|---:|---:|---:|---:|---:|---|\n')
-                  for category,row in report['summary'].items():
-                      a,b=row['baseline'],row['candidate']
-                      status='MET' if row['benchmark_target_met'] else 'NOT MET'
-                      f.write(f'|{category}|{b["n"]}|{a["cer"]:.2%}|{b["cer"]:.2%}|{b["wer"]:.2%}|{b["digits_exact"]}/{b["n"]}|{status}|\n')
-                  f.write(f'\nBenchmark target met: {report["benchmark_target_met"]}.\n')
+                  report=json.loads(p.read_text()); rows=report['cases']
+                  f.write(f'Completed {len(rows)}/{report["expected"]}; complete={report["complete"]}.\n\n')
+                  f.write(f'Nonempty Paddle results: {sum(r["paddle_nonempty"] for r in rows)}. Fallbacks: {sum("PADDLE_FALLBACK" in r["flags"] for r in rows)}.\n\n')
+                  f.write('|Category|Images|Legacy CER|Candidate CER|Worst case CER|Digits exact|Target|\n|---|---:|---:|---:|---:|---:|---|\n')
+                  for cat in dict.fromkeys(r['category'] for r in rows):
+                      subset=[r for r in rows if r['category']==cat]
+                      def cer(key): return sum(r[key]['char_errors'] for r in subset)/sum(r[key]['chars'] for r in subset)
+                      worst=max(r['candidate']['char_errors']/r['candidate']['chars'] for r in subset)
+                      digits=sum(r['candidate']['digits_exact'] for r in subset)
+                      entry=report['summary'].get(cat)
+                      status=('MET' if entry['benchmark_target_met'] else 'NOT MET') if entry else 'PARTIAL'
+                      f.write(f'|{cat}|{len(subset)}|{cer("baseline"):.2%}|{cer("candidate"):.2%}|{worst:.2%}|{digits}/{len(subset)}|{status}|\n')
+                  f.write(f'\nBenchmark target met: {report.get("benchmark_target_met",False)}.\n')
               f.write('\nIndependent real camera validation: PENDING. Production: NOT APPROVED.\n')
           PY
+      - name: Preserve full or partial benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nour-ocr-v21-report
+          path: ${{ runner.temp }}/ocr_report.json
+          if-no-files-found: warn
+          retention-days: 7
